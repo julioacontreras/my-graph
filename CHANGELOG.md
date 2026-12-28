@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- Property indexes also answer `<`, `<=`, `>`, `>=` and `STARTS WITH`.
+  Existing indexes do so after the upgrade, with no change to the data
+  format. The index is used when the range holds clearly fewer nodes than
+  the scan it replaces.
+
 ### Fixed
 
 - **Data loss:** a list or map nested more than 64 levels deep could be

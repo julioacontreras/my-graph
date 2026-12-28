@@ -36,6 +36,17 @@ const LOOKUPS: &[&str] = &[
     "MATCH (n:P) WHERE n.k IN null RETURN n.name",
     "MATCH (n:P:Q {k: 2}) RETURN n.name",
     "MATCH (n:Q {k: 1}) RETURN n.name",
+    "MATCH (n:P) WHERE n.k > 1 RETURN n.name ORDER BY n.name",
+    "MATCH (n:P) WHERE n.k >= 1 AND n.k < 2.5 RETURN n.name ORDER BY n.name",
+    "MATCH (n:P) WHERE 2 <= n.k RETURN n.name ORDER BY n.name",
+    "MATCH (n:P) WHERE n.k > '' RETURN n.name ORDER BY n.name",
+    "MATCH (n:P) WHERE n.k <= true RETURN n.name ORDER BY n.name",
+    "MATCH (n:P) WHERE n.k > null RETURN n.name",
+    "MATCH (n:P) WHERE n.k > 0 AND n.k < 'z' RETURN n.name",
+    "MATCH (n:P) WHERE n.k > 5 AND n.k < 1 RETURN n.name",
+    "MATCH (n:P) WHERE n.k > [0] RETURN n.name",
+    "MATCH (n:P) WHERE n.k STARTS WITH '1' RETURN n.name",
+    "MATCH (n:P) WHERE n.k STARTS WITH 1 RETURN n.name",
 ];
 
 #[test]
@@ -304,4 +315,53 @@ fn where_type_errors_are_still_reported() {
     let db = chain(true);
     assert!(db.execute("MATCH (a:N) WHERE a.i RETURN a", params! {}).is_err());
     assert!(db.execute("MATCH (a:N), (b:N) WHERE a.i = 1 AND b.i RETURN a", params! {}).is_err());
+}
+
+/// Every comparison against every value, on a graph with enough other nodes
+/// for the ranges to be short and the index to be used.
+#[test]
+fn ranges_equal_a_scan() {
+    let big = 1i64 << 53;
+    let mut values: Vec<Value> =
+        [i64::MIN, -3, 0, 1, 2, big - 1, big, big + 1, big + 2, i64::MAX].map(Value::from).into();
+    values.extend([f64::NEG_INFINITY, -2.5, 0.5, 2.0, big as f64, 1e300, f64::INFINITY, f64::NAN].map(Value::from));
+    values.extend(["", "a", "ab", "abc", "b", "ñ", "\u{10ffff}"].map(Value::from));
+    values.extend([Value::from(false), Value::from(true), Value::from(vec![1]), Value::Null]);
+    let build = |indexed: bool| {
+        let db = Database::in_memory().unwrap();
+        if indexed {
+            db.execute("CREATE INDEX FOR (n:P) ON (n.k)", params! {}).unwrap();
+        }
+        for (i, v) in values.iter().enumerate() {
+            db.execute("CREATE (:P {i: $i, k: $k})", params! { "i" => i as i64, "k" => v.clone() }).unwrap();
+        }
+        db.execute("UNWIND range(100, 299) AS i CREATE (:P {i: i})", params! {}).unwrap();
+        db
+    };
+    let (plain, indexed) = (build(false), build(true));
+    for a in &values {
+        for op in ["<", "<=", ">", ">=", "STARTS WITH"] {
+            for q in [
+                format!("MATCH (n:P) WHERE n.k {op} $a RETURN n.i"),
+                format!("MATCH (n:P) WHERE $a {op} n.k RETURN n.i"),
+            ] {
+                let p = || params! { "a" => a.clone() };
+                assert_eq!(rows(&indexed, &q, p()), rows(&plain, &q, p()), "{q} {a:?}");
+            }
+        }
+        for b in &values {
+            let q = "MATCH (n:P) WHERE n.k > $a AND n.k <= $b RETURN n.i";
+            let p = || params! { "a" => a.clone(), "b" => b.clone() };
+            assert_eq!(rows(&indexed, q, p()), rows(&plain, q, p()), "{a:?} {b:?}");
+        }
+    }
+    // bounds that depend on another node or row, and equality next to a range
+    for q in [
+        "UNWIND [1, 'a', 0.5, null] AS x MATCH (n:P) WHERE n.k >= x RETURN x, n.i",
+        "MATCH (a:P {i: 3}), (n:P) WHERE n.k > a.k AND n.k < 1000 RETURN n.i",
+        "MATCH (n:P {k: 2}) WHERE n.k > 1 RETURN n.i",
+        "MATCH (n:P) WHERE n.k > 0 AND n.k > 1 AND n.k < 5 AND n.k < 3 RETURN n.i",
+    ] {
+        assert_eq!(rows(&indexed, q, params! {}), rows(&plain, q, params! {}), "{q}");
+    }
 }

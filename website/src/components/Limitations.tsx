@@ -6,7 +6,7 @@ const ROWS: [string, string][] = [
   ["Many concurrent readers, one writer at a time", "Many concurrent writers (no MVCC)"],
   ["Trusted networks, local or embedded use", "Authentication or TLS (AUTH is accepted but not checked)"],
   ["Cypher reads, writes, MERGE, UNION and paths", "CALL subqueries or user-defined procedures"],
-  ["Equality lookups, unique and not-null constraints", "Range or composite indexes and constraints"],
+  ["Equality and range lookups, unique and not-null constraints", "Composite indexes and constraints"],
 ];
 
 export function Limitations() {

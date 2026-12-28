@@ -5,7 +5,8 @@
 //!   as every variable it uses is bound, so failing branches are pruned early
 //!   instead of after the whole pattern (and any cross product) is enumerated.
 //! - Each path is anchored on its most selective node: a bound variable, then
-//!   an `id(n) = …` lookup, then a property index, then the smallest label.
+//!   an `id(n) = …` lookup, then a property index (an equality before a
+//!   range), then the smallest label.
 //!   A path anchored on its last node is reversed; one anchored in the middle
 //!   is split into two paths that share the anchor. Named paths are only
 //!   reversed, never split, and `shortestPath` patterns run last.
@@ -20,7 +21,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 
-use mygraph_core::{Adjacent, Graph, LabelId, NodeId, PathKey, Properties, RelId, Result, Value};
+use mygraph_core::{Adjacent, Graph, LabelId, NodeId, PathKey, Properties, RelId, Result, Value, ValueRange};
 
 use crate::ast::*;
 use crate::executor::eval::{equals, type_err, Env, Row, Val};
@@ -70,7 +71,18 @@ enum Lookup {
     IdIn(Expr),
     Prop(String, Expr),
     PropIn(String, Expr),
+    /// `low <= n.key <= high`, with at least one side. Strict comparisons use
+    /// it too: the conjunct itself is still checked on every candidate.
+    Range {
+        key: String,
+        low: Option<Expr>,
+        high: Option<Expr>,
+    },
+    Prefix(String, Expr),
 }
+
+/// Ranges longer than this are not counted while planning.
+const MAX_PLANNED_RANGE: usize = 1_000;
 
 struct Hint {
     var: String,
@@ -166,8 +178,39 @@ fn hint_from(e: &Expr) -> Option<Hint> {
             }
             None
         }
+        BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+            let less = matches!(op, BinaryOp::Lt | BinaryOp::Le);
+            let ((v, k), other, below) = match (as_property(l), as_property(r)) {
+                (Some(p), _) => (p, r, less),
+                (None, Some(p)) => (p, l, !less),
+                (None, None) => return None,
+            };
+            let bound = Some((**other).clone());
+            let (low, high) = if below { (None, bound) } else { (bound, None) };
+            make(v, Lookup::Range { key: k.to_string(), low, high }, other)
+        }
+        BinaryOp::StartsWith => {
+            let (v, k) = as_property(l)?;
+            make(v, Lookup::Prefix(k.to_string(), (**r).clone()), r)
+        }
         _ => None,
     }
+}
+
+/// Adds `new` to `hints`. The two sides of a range (`n.x > 1 AND n.x < 5`)
+/// become one lookup when they can be computed at the same time.
+fn add_hint(hints: &mut Vec<Hint>, new: Hint) {
+    if let Lookup::Range { key, low, high } = &new.lookup {
+        for h in hints.iter_mut().filter(|h| h.var == new.var && h.deps == new.deps) {
+            let Lookup::Range { key: k, low: l, high: u } = &mut h.lookup else { continue };
+            let free = if low.is_some() { &mut *l } else { &mut *u };
+            if k == key && free.is_none() {
+                *free = low.clone().or_else(|| high.clone());
+                return;
+            }
+        }
+    }
+    hints.push(new);
 }
 
 /// A node or relationship id given in a query: `Some(None)` for null (matches
@@ -251,7 +294,7 @@ impl<'e, 'g> Matcher<'e, 'g> {
         for expr in conjuncts {
             if let Some(h) = hint_from(&expr) {
                 if local.contains(&h.var) {
-                    hints.push(h);
+                    add_hint(&mut hints, h);
                 }
             }
             let vars = expr_vars(&expr);
@@ -311,6 +354,14 @@ impl<'e, 'g> Matcher<'e, 'g> {
                         true => 10,
                         false => continue,
                     },
+                    // too long to count here: assume a third of the nodes
+                    Lookup::Range { .. } | Lookup::Prefix(..) => {
+                        match self.count_range(np, &h.lookup, sample, MAX_PLANNED_RANGE) {
+                            Some(n) if n <= MAX_PLANNED_RANGE => n + 1,
+                            Some(_) => (best / 3).max(MAX_PLANNED_RANGE),
+                            None => continue,
+                        }
+                    }
                 };
                 best = best.min(c);
             }
@@ -335,6 +386,48 @@ impl<'e, 'g> Matcher<'e, 'g> {
             .and_then(|v| v.into_property().ok())
             .and_then(|v| self.env.graph.count_by_property(label, key, &v));
         exact.map_or(3, |n| n + 1)
+    }
+
+    /// The key and values of a range lookup, or `None` for other lookups and
+    /// for bounds that cannot be computed or stored.
+    fn range_of<'l>(&self, lookup: &'l Lookup, row: &Row) -> Option<(&'l str, ValueRange)> {
+        let value = |e: &Expr| self.env.eval(e, row).ok()?.into_property().ok();
+        match lookup {
+            Lookup::Range { key, low, high } => {
+                let side = |e: &Option<Expr>| match e {
+                    None => Some(None),
+                    Some(e) => value(e).map(Some),
+                };
+                Some((key, ValueRange::Between { low: side(low)?, high: side(high)? }))
+            }
+            Lookup::Prefix(key, e) => match value(e)? {
+                Value::String(s) => Some((key, ValueRange::Prefix(s))),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// How many nodes a range lookup finds, counting up to about `max`.
+    /// `None` when it is not a range or no index can answer it.
+    fn count_range(&self, np: &NodePattern, lookup: &Lookup, row: &Row, max: usize) -> Option<usize> {
+        let (key, range) = self.range_of(lookup, row)?;
+        np.labels.iter().find_map(|l| self.env.graph.count_by_range(l, key, &range, max))
+    }
+
+    /// The nodes of the shortest ready range lookup on `np`, if it finds fewer
+    /// than `max`.
+    fn range_candidates(&self, np: &NodePattern, row: &Row, max: usize) -> Option<Vec<NodeId>> {
+        let v = np.variable.as_ref()?;
+        let mut best = None;
+        let mut max = max;
+        for h in self.hints.iter().filter(|h| &h.var == v && h.deps.iter().all(|d| row.contains_key(d))) {
+            if let Some(n) = self.count_range(np, &h.lookup, row, max).filter(|n| *n < max) {
+                (best, max) = (Some(&h.lookup), n);
+            }
+        }
+        let (key, range) = self.range_of(best?, row)?;
+        np.labels.iter().find_map(|l| self.env.graph.nodes_by_range(l, key, &range))
     }
 
     /// Estimated number of start candidates when a path is started from the
@@ -534,8 +627,13 @@ impl<'e, 'g> Matcher<'e, 'g> {
         }
         let smallest = np.labels.iter().min_by_key(|l| g.label_count(l));
         let label_count = smallest.map_or(g.node_count(), |l| g.label_count(l));
-        if let Some(rp) = first.filter(|rp| rp.length.is_none() && !rp.types.is_empty()) {
-            let typed: usize = rp.types.iter().map(|t| g.rel_type_count(t)).sum();
+        let typed_rel = first.filter(|rp| rp.length.is_none() && !rp.types.is_empty());
+        let typed = typed_rel.map_or(usize::MAX, |rp| rp.types.iter().map(|t| g.rel_type_count(t)).sum());
+        // a range must be clearly shorter than the scan: its ids are sorted
+        if let Some(ids) = self.range_candidates(np, row, label_count.min(typed.saturating_mul(2)) / 2) {
+            return Ok(ids);
+        }
+        if let Some(rp) = typed_rel {
             // collecting endpoints costs a lookup per relationship: only worth
             // it when the type is clearly rarer than the scan it replaces
             if typed.saturating_mul(2) < label_count {
@@ -626,6 +724,8 @@ impl<'e, 'g> Matcher<'e, 'g> {
                 }
                 _ => None,
             },
+            // ranges are only worth it when short: see `range_candidates`
+            Lookup::Range { .. } | Lookup::Prefix(..) => None,
             Lookup::Prop(k, e) => {
                 if !np.labels.iter().any(|l| g.has_index(l, k)) {
                     return Ok(None);

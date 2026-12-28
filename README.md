@@ -460,18 +460,20 @@ are kept up to date on every write, are saved with the data, and belong to
 the current schema (create them in each schema that needs them).
 
 An index is used when the node pattern has the indexed label and the
-property is compared for equality with a value known at that point:
+property is compared with a value known at that point:
 
 | Uses the index on `:User(name)` | Does not |
 |---|---|
 | `MATCH (u:User {name: $n})` | `MATCH (u {name: $n})` (no label) |
-| `MATCH (u:User) WHERE u.name = $n` | `WHERE u.name STARTS WITH 'A'`, `<`, `>`, `CONTAINS` |
+| `MATCH (u:User) WHERE u.name = $n` | `WHERE u.name CONTAINS 'a'`, `ENDS WITH`, `=~` |
 | `MATCH (u:User) WHERE u.name IN $names` | `WHERE toLower(u.name) = 'alice'` |
 | `UNWIND $rows AS r MATCH (u:User {name: r.name})` | `WHERE u.name = 'a' OR u.name = 'b'` (use `IN`) |
+| `WHERE u.age >= 18 AND u.age < 65` (if few nodes match) | `WHERE u.age + 1 > 18` |
+| `WHERE u.name STARTS WITH 'A'` (if few nodes match) | `WHERE NOT u.age < 18` |
 
 Indexed values are booleans, integers, floats and strings (`1` and `1.0`
 are the same key). Lists and maps are not indexed. A lookup with one of them
-falls back to a scan, and so does a lookup with an integer beyond ±2^53.
+falls back to a scan, and so does an equality with an integer beyond ±2^53.
 Results are the same with or without an index, only the speed changes.
 
 ### Constraints
@@ -538,7 +540,7 @@ Current version: **v0.4**.
 | Databases / schemas | Multiple databases with isolated schemas; `CREATE/DROP/USE DATABASE`, `CREATE/DROP/USE SCHEMA`, `SHOW DATABASES/SCHEMAS` |
 | Cypher | `MATCH`, `OPTIONAL MATCH`, `WHERE`, variable-length relationships (`-[:T*1..5]->`), named paths (`p = ...`), `shortestPath` / `allShortestPaths`, `CREATE`, `MERGE` (`ON CREATE` / `ON MATCH`), `SET` (`=`, `+=`, labels), `REMOVE`, `DELETE`, `DETACH DELETE`, `UNWIND`, `WITH`, `RETURN` (`DISTINCT`, `ORDER BY`, `SKIP`, `LIMIT`), `UNION` / `UNION ALL`, `CALL` built-in procedures, `count/sum/avg/min/max/collect`, `CASE`, `=~` regular expressions, parameters, scalar functions; errors carry line/column |
 | Constraints | Unique and not-null constraints on a node label and property (`CREATE CONSTRAINT ... REQUIRE n.p IS UNIQUE` / `IS NOT NULL`, `DROP CONSTRAINT`, `SHOW CONSTRAINTS`), checked at the end of each statement |
-| Indexes and planning | Label and relationship-type indexes; property equality indexes (`CREATE INDEX FOR (n:L) ON (n.p)` or `CREATE INDEX ON :L(p)`, `DROP INDEX`, `SHOW INDEXES`), used by inline properties, `WHERE n.p = x` and `IN`; `id(n) = x` and `id(r) = x` lookups; each path starts from its most selective node or relationship and `WHERE` is checked as soon as its variables are bound |
+| Indexes and planning | Label and relationship-type indexes; property indexes for equality and ranges (`CREATE INDEX FOR (n:L) ON (n.p)` or `CREATE INDEX ON :L(p)`, `DROP INDEX`, `SHOW INDEXES`), used by inline properties, `WHERE n.p = x`, `IN`, `<`, `<=`, `>`, `>=` and `STARTS WITH`; `id(n) = x` and `id(r) = x` lookups; each path starts from its most selective node or relationship and `WHERE` is checked as soon as its variables are bound |
 | Paths | Bidirectional breadth-first `shortestPath`, weighted `shortestPath(..., {weight: 'p'})` (bidirectional Dijkstra), `allShortestPaths`; per-schema cache of path searches with change-based invalidation |
 | Transactions | Auto-commit per statement; explicit transactions with commit/rollback (rollback on drop); statement-level atomicity; read-only scripts run concurrently |
 | Storage | WAL (CRC32, fsync on commit) + snapshot checkpoints, crash recovery, torn-write detection, exclusive directory lock |
@@ -547,7 +549,7 @@ Current version: **v0.4**.
 | Server | `mygraph-server start`: TCP, [protocol v1](PROTOCOL.md), one session per connection, explicit transactions |
 | Python client | [`python/`](python/README.md): `run(cypher)`, CRUD helpers for nodes/relationships, transactions; standard library only |
 
-**Not yet:** range or composite indexes, composite constraints, a cost-based
+**Not yet:** composite indexes, composite constraints, a cost-based
 planner, MVCC/concurrent writers, page-based storage, authentication
 (`AUTH` is accepted but not checked), TLS, import/export, security.
 

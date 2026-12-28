@@ -4,6 +4,8 @@
 //! returns its inverse. The same `Change` records serve as redo entries for the
 //! WAL and as undo entries for rollback.
 
+use std::cmp::Ordering;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -225,10 +227,10 @@ pub struct ConstraintInfo {
     pub owns_index: bool,
 }
 
-/// Hashable form of an indexable property value. Values that are equal under
+/// Sortable form of an indexable property value. Values that are equal under
 /// Cypher equality map to the same key (`1` and `1.0` included). Lists, maps,
 /// byte arrays and NaN are not indexed; lookups with them fall back to a scan.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IndexKey {
     Bool(bool),
     Int(i64),
@@ -256,6 +258,93 @@ impl IndexKey {
             return Some(IndexKey::Int(f as i64));
         }
         Some(IndexKey::Float(f.to_bits()))
+    }
+
+    /// Integers and floats share a rank: Cypher compares them with each other.
+    fn rank(&self) -> u8 {
+        match self {
+            IndexKey::Bool(_) => 0,
+            IndexKey::Int(_) | IndexKey::Float(_) => 1,
+            IndexKey::Str(_) => 2,
+        }
+    }
+
+    fn number(&self) -> f64 {
+        match self {
+            IndexKey::Int(i) => *i as f64,
+            IndexKey::Float(bits) => f64::from_bits(*bits),
+            IndexKey::Bool(_) | IndexKey::Str(_) => f64::NAN,
+        }
+    }
+}
+
+/// Booleans, then numbers, then strings. Numbers are ordered as `f64`, like
+/// Cypher compares an integer with a float; keys that share an `f64` are the
+/// integers in order and then the float.
+impl Ord for IndexKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (IndexKey::Bool(a), IndexKey::Bool(b)) => a.cmp(b),
+            (IndexKey::Str(a), IndexKey::Str(b)) => a.cmp(b),
+            (IndexKey::Int(a), IndexKey::Int(b)) => a.cmp(b),
+            (IndexKey::Int(_) | IndexKey::Float(_), IndexKey::Int(_) | IndexKey::Float(_)) => {
+                let is_float = |k: &IndexKey| matches!(k, IndexKey::Float(_));
+                self.number().total_cmp(&other.number()).then(is_float(self).cmp(&is_float(other)))
+            }
+            _ => self.rank().cmp(&other.rank()),
+        }
+    }
+}
+
+impl PartialOrd for IndexKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// A range of property values, for [`Graph::nodes_by_range`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ValueRange {
+    /// From `low` to `high`; a missing side is open. Bounds are inclusive.
+    Between { low: Option<Value>, high: Option<Value> },
+    /// Strings starting with this one.
+    Prefix(String),
+}
+
+impl ValueRange {
+    /// The first and last key of the range (`None`: up to the last string).
+    /// The outer `None` means the index cannot answer; the inner one, that no
+    /// value is in the range.
+    #[allow(clippy::type_complexity)]
+    fn keys(&self) -> Option<Option<(IndexKey, Option<IndexKey>)>> {
+        let (low, high) = match self {
+            ValueRange::Prefix(p) => return Some(Some((IndexKey::Str(p.clone()), None))),
+            ValueRange::Between { low, high } => (low, high),
+        };
+        if [low, high].into_iter().flatten().any(Value::is_null) {
+            return Some(None); // comparing with null never holds
+        }
+        let key = |v: &Option<Value>| match v {
+            None => Some(None),
+            Some(v) => IndexKey::from_value(v).map(Some),
+        };
+        let (low, high) = (key(low)?, key(high)?);
+        let rank = low.as_ref().or(high.as_ref())?.rank();
+        if high.as_ref().is_some_and(|h| h.rank() != rank) {
+            return Some(None); // values of different types do not compare
+        }
+        // Several integers beyond 2^53 share one f64, so a number bound is
+        // widened to take in every key with its f64.
+        let float = |f: f64| IndexKey::Float(f.to_bits());
+        let (low, high) = match rank {
+            0 => (low.unwrap_or(IndexKey::Bool(false)), Some(high.unwrap_or(IndexKey::Bool(true)))),
+            1 => (
+                float(low.map_or(f64::NEG_INFINITY, |k| k.number().next_down())),
+                Some(float(high.map_or(f64::INFINITY, |k| k.number()))),
+            ),
+            _ => (low.unwrap_or(IndexKey::Str(String::new())), high),
+        };
+        Some(high.as_ref().is_none_or(|h| low <= *h).then_some((low, high)))
     }
 }
 
@@ -312,19 +401,19 @@ impl Postings {
     }
 }
 
-/// An equality index over one `(label, property)` pair.
+/// An equality and range index over one `(label, property)` pair.
 #[derive(Debug, Clone, Default)]
 struct PropIndex {
     name: String,
-    entries: HashMap<IndexKey, Postings>,
+    entries: BTreeMap<IndexKey, Postings>,
 }
 
 impl PropIndex {
     fn insert(&mut self, value: &Value, id: NodeId) {
         if let Some(k) = IndexKey::from_value(value) {
             match self.entries.entry(k) {
-                std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().insert(id),
-                std::collections::hash_map::Entry::Vacant(e) => {
+                Entry::Occupied(mut e) => e.get_mut().insert(id),
+                Entry::Vacant(e) => {
                     e.insert(Postings::One(id));
                 }
             }
@@ -337,6 +426,21 @@ impl PropIndex {
                 self.entries.remove(&k);
             }
         }
+    }
+
+    /// The postings of the values in `range`, in value order. `None` when the
+    /// index cannot answer.
+    fn range<'a>(&'a self, range: &'a ValueRange) -> Option<impl Iterator<Item = &'a Postings> + 'a> {
+        let keys = range.keys()?;
+        let within = keys.map(|(low, high)| match high {
+            Some(high) => self.entries.range(low..=high),
+            None => self.entries.range(low..),
+        });
+        let in_prefix = move |k: &IndexKey| match (range, k) {
+            (ValueRange::Prefix(p), IndexKey::Str(s)) => s.starts_with(p.as_str()),
+            _ => true,
+        };
+        Some(within.into_iter().flatten().take_while(move |(k, _)| in_prefix(k)).map(|(_, p)| p))
     }
 }
 
@@ -588,6 +692,39 @@ impl Graph {
         }
         let k = IndexKey::from_value(value)?;
         Some(idx.entries.get(&k).map_or(0, Postings::len))
+    }
+
+    fn index_on(&self, label: &str, key: &str) -> Option<&PropIndex> {
+        self.labels.get(label).and_then(|l| self.prop_index.get(&l)).and_then(|m| m.get(key))
+    }
+
+    /// Ids of the nodes with `label` whose `key` is in `range`, in ascending
+    /// order. It may include a few just outside (bounds are inclusive and
+    /// large integers are rounded), so the caller must check each node. `None`
+    /// when there is no such index or a bound is not indexable.
+    pub fn nodes_by_range(&self, label: &str, key: &str, range: &ValueRange) -> Option<Vec<NodeId>> {
+        let mut ids = Vec::new();
+        for p in self.index_on(label, key)?.range(range)? {
+            match p {
+                Postings::One(id) => ids.push(*id),
+                Postings::Many(set) => ids.extend(set),
+            }
+        }
+        ids.sort_unstable();
+        Some(ids)
+    }
+
+    /// How many ids [`Graph::nodes_by_range`] would return. Stops counting
+    /// once there are more than `max`. `None` in the same cases.
+    pub fn count_by_range(&self, label: &str, key: &str, range: &ValueRange, max: usize) -> Option<usize> {
+        let mut n = 0;
+        for p in self.index_on(label, key)?.range(range)? {
+            n += p.len();
+            if n > max {
+                break;
+            }
+        }
+        Some(n)
     }
 
     /// Every property index, ordered by label then key.
@@ -939,7 +1076,7 @@ impl Graph {
                     return Err(MyGraphError::AlreadyExists(format!("index `{name}`")));
                 }
                 let lid = self.labels.intern(label);
-                let mut idx = PropIndex { name: name.clone(), entries: HashMap::new() };
+                let mut idx = PropIndex { name: name.clone(), entries: BTreeMap::new() };
                 for nid in self.label_index.get(&lid).into_iter().flatten() {
                     if let Some(v) = self.nodes.get(nid).and_then(|n| n.properties.get(key)) {
                         idx.insert(v, *nid);
@@ -1158,6 +1295,26 @@ mod tests {
         }
         assert_eq!(g.nodes_by_property("User", "name", &Value::from("x")), Some(vec![]));
         assert_eq!(g.indexes()[0].entries, 0);
+    }
+
+    #[test]
+    fn index_keys_are_ordered_like_cypher_compares() {
+        let big = 1i64 << 53;
+        let mut values = vec![Value::from(false), Value::from(true)];
+        values.extend([f64::NEG_INFINITY, -1.5, -0.0, 0.5, 2.0, 2.5, 1e300, f64::INFINITY].map(Value::from));
+        values.extend([i64::MIN, -2, 1, big - 1, big, big + 1, big + 2, i64::MAX - 1, i64::MAX].map(Value::from));
+        values.extend([big as f64, i64::MAX as f64].map(Value::from));
+        values.extend(["", "a", "ab", "b"].map(Value::from));
+        let keys: Vec<IndexKey> = values.iter().map(|v| IndexKey::from_value(v).unwrap()).collect();
+        for a in &keys {
+            for b in &keys {
+                assert_eq!(a.cmp(b), b.cmp(a).reverse(), "{a:?} {b:?}");
+                assert_eq!(a.cmp(b).is_eq(), a == b, "{a:?} {b:?}");
+                for c in &keys {
+                    assert!(!(a <= b && b <= c) || a <= c, "{a:?} {b:?} {c:?}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -15,7 +15,7 @@ pub use catalog::{Catalog, GraphDatabase, IdAllocator, Op, Schema, DEFAULT_DATAB
 pub use error::{MyGraphError, Result};
 pub use graph::{
     Adjacent, Change, ConstraintInfo, ConstraintKind, Graph, IdHasher, IdMap, IdSet, IndexInfo, IndexKey, LabelId,
-    Node, NodeId, RelId, RelTypeId, Relationship, SchemaId,
+    Node, NodeId, RelId, RelTypeId, Relationship, SchemaId, ValueRange,
 };
 pub use path_cache::{CachedPaths, PathCache, PathKey, DEFAULT_PATH_CACHE_ENTRIES};
 pub use props::{KeyInterner, Properties};
