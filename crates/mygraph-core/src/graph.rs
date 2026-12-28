@@ -376,6 +376,15 @@ fn rel_not_found(id: RelId) -> MyGraphError {
     MyGraphError::NotFound(format!("relationship {id}"))
 }
 
+/// Removes `rel` from an adjacency list, keeping the order. Searches from the
+/// end: undoing a load and deleting a whole node both remove the newest first,
+/// which makes each removal constant time however many relationships there are.
+fn remove_adjacent(list: &mut Vec<Adjacent>, rel: RelId) {
+    if let Some(i) = list.iter().rposition(|a| a.rel == rel) {
+        list.remove(i);
+    }
+}
+
 fn check_storable(key: &str, value: &Value) -> Result<()> {
     // checked first: the other check walks the whole value
     if value.nests_deeper_than(MAX_VALUE_NESTING) {
@@ -475,6 +484,13 @@ impl Graph {
         let mut all: Vec<&Node> = self.nodes.values().collect();
         all.sort_unstable_by_key(|n| n.id);
         all.into_iter()
+    }
+
+    /// The id of every node, in ascending order, without visiting the nodes.
+    pub fn node_ids(&self) -> Vec<NodeId> {
+        let mut ids: Vec<NodeId> = self.nodes.keys().copied().collect();
+        ids.sort_unstable();
+        ids
     }
 
     /// Every relationship, in id order. Sorts, so O(n log n): for scans and
@@ -839,10 +855,10 @@ impl Graph {
             Change::DeleteRelationship { id } => {
                 let rel = self.relationships.remove(id).ok_or_else(|| rel_not_found(*id))?;
                 if let Some(n) = self.nodes.get_mut(&rel.start_node) {
-                    n.outgoing.retain(|a| a.rel != *id);
+                    remove_adjacent(&mut n.outgoing, *id);
                 }
                 if let Some(n) = self.nodes.get_mut(&rel.end_node) {
-                    n.incoming.retain(|a| a.rel != *id);
+                    remove_adjacent(&mut n.incoming, *id);
                 }
                 if let Some(set) = self.rel_type_index.get_mut(&rel.rel_type) {
                     set.remove(id);

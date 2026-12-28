@@ -23,6 +23,12 @@
 
 ### Changed
 
+- `LIMIT` stops the search early when it directly follows a `MATCH` and there
+  is no `ORDER BY`, `DISTINCT` or aggregate: `MATCH (n) RETURN n LIMIT 10` no
+  longer builds a row for every node. A type error in rows that are no longer
+  visited is not reported.
+- Deleting a node with many relationships, and undoing a large load, take time
+  proportional to the number of relationships instead of its square.
 - New limits, which return an error instead of overflowing the stack: 100
   levels of nesting in an expression, 1,000 chained operators (`AND`, `OR`,
   `XOR` and comparisons are not limited), 300 paths plus relationships in the

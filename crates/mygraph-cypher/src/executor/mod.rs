@@ -161,10 +161,11 @@ impl Executor<'_> {
     fn run_single(&mut self, q: &SingleQuery, target: &mut Target<'_, '_>) -> Result<ExecResult> {
         let mut rows: Vec<Row> = vec![Row::new()];
         let mut out = ExecResult::default();
-        for clause in &q.clauses {
+        for (i, clause) in q.clauses.iter().enumerate() {
             rows = match clause {
                 Clause::Match { optional, patterns, filter } => {
-                    self.do_match(target.graph(), rows, *optional, patterns, filter.as_ref())?
+                    let max = self.rows_needed(target.graph(), q.clauses.get(i + 1));
+                    self.do_match(target.graph(), rows, *optional, patterns, filter.as_ref(), max)?
                 }
                 Clause::Create { patterns } => {
                     let ctx = target.writer()?;
@@ -262,6 +263,24 @@ impl Executor<'_> {
 
     // ---- MATCH ----
 
+    /// How many rows of a MATCH the clause after it uses: `SKIP` + `LIMIT`
+    /// when it is a projection that takes rows as they come, otherwise all.
+    fn rows_needed(&self, graph: &Graph, next: Option<&Clause>) -> usize {
+        let Some(Clause::Return(p) | Clause::With { projection: p, .. }) = next else { return usize::MAX };
+        if p.distinct || !p.order_by.is_empty() || p.items.iter().any(|i| i.expr.contains_aggregate()) {
+            return usize::MAX;
+        }
+        // an invalid count is reported by the projection
+        let count = |e: &Expr| match self.env(graph).eval(e, &Row::new()) {
+            Ok(Val::Int(i)) => usize::try_from(i).ok(),
+            _ => None,
+        };
+        let Some(limit) = p.limit.as_ref().and_then(count) else { return usize::MAX };
+        let Some(skip) = p.skip.as_ref().map_or(Some(0), count) else { return usize::MAX };
+        // `RETURN *` takes its columns from the first row, even with LIMIT 0
+        limit.saturating_add(skip).max(1)
+    }
+
     fn do_match(
         &self,
         graph: &Graph,
@@ -269,13 +288,14 @@ impl Executor<'_> {
         optional: bool,
         patterns: &[PathPattern],
         filter: Option<&Expr>,
+        max: usize,
     ) -> Result<Vec<Row>> {
         let Some(sample) = rows.first() else { return Ok(rows) };
         let env = self.env(graph);
         let matcher = matcher::Matcher::new(&env, patterns, filter, sample);
         let mut out = Vec::new();
         for row in rows {
-            let matches = matcher.run(row.clone())?;
+            let matches = matcher.run(row.clone(), max - out.len())?;
             if matches.is_empty() && optional {
                 let mut r = row;
                 for p in patterns {
@@ -286,6 +306,9 @@ impl Executor<'_> {
                 out.push(r);
             } else {
                 out.extend(matches);
+            }
+            if out.len() >= max {
+                break;
             }
         }
         Ok(out)
@@ -413,7 +436,7 @@ impl Executor<'_> {
             // creating duplicates.
             let matches = {
                 let env = self.env(ctx.graph());
-                matcher::Matcher::new(&env, std::slice::from_ref(pattern), None, &row).run(row.clone())?
+                matcher::Matcher::new(&env, std::slice::from_ref(pattern), None, &row).run(row.clone(), usize::MAX)?
             };
             if matches.is_empty() {
                 let mut r = row;
@@ -595,7 +618,8 @@ impl Executor<'_> {
                 }
             }
         }
-        for r in rels {
+        // newest first: see `remove_adjacent` in the graph
+        for r in rels.into_iter().rev() {
             if ctx.graph().relationship(r).is_some() {
                 ctx.delete_relationship(r)?;
                 self.stats.relationships_deleted += 1;

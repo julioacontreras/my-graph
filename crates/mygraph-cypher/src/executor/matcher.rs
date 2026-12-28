@@ -17,6 +17,7 @@
 //! whole MATCH, node and relationship checks on every step), so the plan only
 //! changes how fast results are found, not which results are found.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 
 use mygraph_core::{Adjacent, Graph, LabelId, NodeId, PathKey, Properties, RelId, Result, Value};
@@ -88,6 +89,8 @@ pub(crate) struct Matcher<'e, 'g> {
     /// Conjuncts checked when their last variable becomes bound.
     conj: Vec<Conjunct>,
     hints: Vec<Hint>,
+    /// The search stops once it has this many matches (see [`Matcher::run`]).
+    max: Cell<usize>,
 }
 
 fn expr_vars(e: &Expr) -> Vec<String> {
@@ -270,7 +273,8 @@ impl<'e, 'g> Matcher<'e, 'g> {
                 p
             })
             .collect();
-        let mut m = Matcher { env, pats: Vec::new(), hidden: counter > 0, pre, conj, hints };
+        let mut m =
+            Matcher { env, pats: Vec::new(), hidden: counter > 0, pre, conj, hints, max: Cell::new(usize::MAX) };
         m.pats = if inline_props_depend_on(&patterns, &local) {
             patterns.into_iter().map(|p| m.written_order(p)).collect()
         } else {
@@ -419,8 +423,10 @@ impl<'e, 'g> Matcher<'e, 'g> {
         out
     }
 
-    /// All matches for one input row (before the final projection).
-    pub fn run(&self, row: Row) -> Result<Vec<Row>> {
+    /// The matches for one input row (before the final projection): all of
+    /// them, or the first `max`.
+    pub fn run(&self, row: Row, max: usize) -> Result<Vec<Row>> {
+        self.max.set(max);
         for c in &self.pre {
             if !self.holds(&c.expr, &row)? {
                 return Ok(Vec::new());
@@ -435,6 +441,11 @@ impl<'e, 'g> Matcher<'e, 'g> {
             }
         }
         Ok(out)
+    }
+
+    /// Whether the search has all the matches it was asked for.
+    fn done(&self, out: &[Row]) -> bool {
+        out.len() >= self.max.get()
     }
 
     fn holds(&self, e: &Expr, row: &Row) -> Result<bool> {
@@ -476,6 +487,9 @@ impl<'e, 'g> Matcher<'e, 'g> {
             return Ok(());
         }
         for nid in self.start_candidates(&p.start, p.steps.first().map(|(r, _)| r), &row)? {
+            if self.done(out) {
+                break;
+            }
             if !check.matches(self.env.graph, nid) {
                 continue;
             }
@@ -530,7 +544,7 @@ impl<'e, 'g> Matcher<'e, 'g> {
         }
         Ok(match smallest {
             Some(label) => g.node_ids_with_label(label),
-            None => g.nodes().map(|n| n.id).collect(),
+            None => g.node_ids(),
         })
     }
 
@@ -669,6 +683,9 @@ impl<'e, 'g> Matcher<'e, 'g> {
             return self.expand_var(pi, step, &st, len, cur, &row, used, out);
         }
         for (rid, other) in st.edges(self.env.graph, cur, used) {
+            if self.done(out) {
+                break;
+            }
             match st.bound_rel {
                 None => {}
                 Some(Val::Rel(b)) if *b == rid => {}
@@ -714,6 +731,9 @@ impl<'e, 'g> Matcher<'e, 'g> {
         self.reach_var(pi, step, st, len, start, row, used, &trail, out)?;
         let mut pending = vec![branches(start, 0, used)];
         while let Some(edges) = pending.last_mut() {
+            if self.done(out) {
+                break; // the callers stop too, so `used` is not read again
+            }
             if let Some((rid, other)) = edges.next() {
                 used.push(rid);
                 trail.push(rid);
@@ -815,6 +835,9 @@ impl<'e, 'g> Matcher<'e, 'g> {
             return Ok(());
         }
         for s in self.start_candidates(&p.start, None, &row)? {
+            if self.done(out) {
+                break;
+            }
             if !start_check.matches(g, s) {
                 continue;
             }
@@ -824,6 +847,9 @@ impl<'e, 'g> Matcher<'e, 'g> {
             }
             let Some(st) = StepCtx::new(self.env, rp, end, &r1)? else { return Ok(()) };
             for e in self.start_candidates(end, None, &r1)? {
+                if self.done(out) {
+                    break;
+                }
                 if !st.node_ok(g, e)? {
                     continue;
                 }
