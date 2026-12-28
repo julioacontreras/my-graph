@@ -79,7 +79,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "mygraph"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "mygraph-core",
  "mygraph-cypher",
@@ -89,7 +89,7 @@ dependencies = [
 
 [[package]]
 name = "mygraph-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "mygraph",
  "mygraph-client",
@@ -97,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "mygraph-client"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "mygraph",
  "mygraph-core",
@@ -107,14 +107,14 @@ dependencies = [
 
 [[package]]
 name = "mygraph-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "mygraph-cypher"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "mygraph-core",
  "regex",
@@ -122,14 +122,14 @@ dependencies = [
 
 [[package]]
 name = "mygraph-protocol"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "mygraph-core",
 ]
 
 [[package]]
 name = "mygraph-server"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "mygraph",
  "mygraph-protocol",
@@ -138,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "mygraph-storage"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "crc32fast",
  "mygraph-core",

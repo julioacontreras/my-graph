@@ -532,7 +532,7 @@ being updated, and results are always the same as without the cache.
 
 ## Status
 
-Current version: **v0.4**.
+Current version: **v0.5**.
 
 | Area | Implemented |
 |---|---|

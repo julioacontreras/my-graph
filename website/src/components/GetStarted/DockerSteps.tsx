@@ -110,7 +110,7 @@ export function DockerSteps() {
             or keep it on a private network.
           </Callout>
           <Callout title="Upgrading.">
-            0.4 reads data from every earlier version. Data written by 0.4 cannot be read by 0.3 or earlier, so a
+            0.5 reads data from every earlier version. Data written by 0.4 or later cannot be read by 0.3 or earlier, so a
             downgrade needs the backup. 0.1 cannot read data written by 0.2 or later. Back up the volume before
             upgrading.{" "}
             <a className="link" href={links.changelog}>Changelog</a>

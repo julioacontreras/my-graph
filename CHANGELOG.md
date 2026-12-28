@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.5.0
+
+Range indexes, faster `LIMIT` and deletes, and a database that no longer
+loses data silently or stops on a deep query.
+
+Upgrade notes: the snapshot, WAL and protocol formats are unchanged, so 0.5
+and 0.4 read each other's data and the existing clients keep working. A data
+directory whose WAL is damaged before its last record now fails to open
+instead of losing the later transactions: restore a backup, or copy the
+directory before trying to recover it. The same happens with a list or map
+nested more than 64 levels deep that 0.4 stored: remove it before upgrading.
 
 ### Added
 
@@ -8,6 +18,24 @@
   Existing indexes do so after the upgrade, with no change to the data
   format. The index is used when the range holds clearly fewer nodes than
   the scan it replaces.
+- Benchmark `examples/bench_mixed.rs`: mixed reads and writes, power-law
+  graphs, nodes with many relationships, checkpoints and recovery.
+
+### Changed
+
+- `LIMIT` stops the search early when it directly follows a `MATCH` and there
+  is no `ORDER BY`, `DISTINCT` or aggregate: `MATCH (n) RETURN n LIMIT 10` no
+  longer builds a row for every node. A type error in rows that are no longer
+  visited is not reported.
+- Deleting a node with many relationships, and undoing a large load, take time
+  proportional to the number of relationships instead of its square.
+- New limits, which return an error instead of overflowing the stack: 100
+  levels of nesting in an expression, 1,000 chained operators (`AND`, `OR`,
+  `XOR` and comparisons are not limited), 300 paths plus relationships in the
+  patterns of one `MATCH` or `MERGE`, and 64 levels of nested lists and maps
+  in a value.
+- An equality lookup on an index takes about 0.3 µs longer; an index on
+  strings uses about 20% less memory.
 
 ### Fixed
 
@@ -27,20 +55,6 @@
   `sync_on_commit(false)` everything after the first damaged record is.
 - A crash while a new data directory was being created could leave a WAL that
   could not be opened, or lose the file after a power failure.
-
-### Changed
-
-- `LIMIT` stops the search early when it directly follows a `MATCH` and there
-  is no `ORDER BY`, `DISTINCT` or aggregate: `MATCH (n) RETURN n LIMIT 10` no
-  longer builds a row for every node. A type error in rows that are no longer
-  visited is not reported.
-- Deleting a node with many relationships, and undoing a large load, take time
-  proportional to the number of relationships instead of its square.
-- New limits, which return an error instead of overflowing the stack: 100
-  levels of nesting in an expression, 1,000 chained operators (`AND`, `OR`,
-  `XOR` and comparisons are not limited), 300 paths plus relationships in the
-  patterns of one `MATCH` or `MERGE`, and 64 levels of nested lists and maps
-  in a value.
 
 ## 0.4.0
 
