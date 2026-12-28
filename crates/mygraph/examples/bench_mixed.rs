@@ -4,13 +4,15 @@
 //! ```text
 //! cargo run --release -p mygraph --example bench_mixed -- \
 //!     [--nodes N] [--rels N] [--graph uniform|powerlaw] [--threads N]
-//!     [--secs N] [--data DIR] [--no-sync]
+//!     [--secs N] [--data DIR] [--no-sync] [--contention]
 //! ```
 //!
 //! Defaults: 100,000 nodes, 1,000,000 relationships, uniform, 4 threads, 3 s
 //! per profile, in memory. `--data` must name an empty or new directory; it
 //! adds the checkpoint and recovery measurements. `--no-sync` skips the fsync
-//! on commit, to see how much of the write latency it is.
+//! on commit, to see how much of the write latency it is. `--contention` runs
+//! only the reads of 1, 8 and 32 threads: alone, next to a writer, and next to
+//! transactions that stay open for a while.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,14 +46,28 @@ struct Args {
     secs: u64,
     data: Option<PathBuf>,
     sync: bool,
+    contention: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut a = Args { nodes: 100_000, rels: 1_000_000, powerlaw: false, threads: 4, secs: 3, data: None, sync: true };
+    let mut a = Args {
+        nodes: 100_000,
+        rels: 1_000_000,
+        powerlaw: false,
+        threads: 4,
+        secs: 3,
+        data: None,
+        sync: true,
+        contention: false,
+    };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
         if flag == "--no-sync" {
             a.sync = false;
+            continue;
+        }
+        if flag == "--contention" {
+            a.contention = true;
             continue;
         }
         let v = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -243,6 +259,77 @@ fn mixed(db: &Database, a: &Args, threads: usize, read_percent: u64) {
     report("writes", writes, window);
 }
 
+/// What runs next to the readers of [`contention`].
+#[derive(Clone, Copy, PartialEq)]
+enum Beside {
+    Nothing,
+    /// One thread that writes without a pause.
+    Writer,
+    /// One thread that keeps a transaction open for `HOLD`, commits it, and
+    /// waits as long before the next one.
+    Transactions,
+}
+
+const HOLD: Duration = Duration::from_millis(20);
+
+/// The latency of `readers` threads that only read, next to `beside`.
+fn contention(db: &Database, a: &Args, readers: usize, beside: Beside) {
+    let stop = AtomicBool::new(false);
+    let start = Instant::now();
+    let (reads, writes) = std::thread::scope(|s| {
+        let stop = &stop;
+        let workers: Vec<_> = (0..readers)
+            .map(|t| {
+                s.spawn(move || {
+                    let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ (t as u64 + 1).wrapping_mul(0xD1B5_4A32_D192_ED03));
+                    let mut times = Vec::new();
+                    while !stop.load(Ordering::Relaxed) {
+                        let t = Instant::now();
+                        read(db, &mut rng, a.nodes);
+                        times.push(t.elapsed());
+                    }
+                    times
+                })
+            })
+            .collect();
+        let writer = s.spawn(move || {
+            let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+            let mut times = Vec::new();
+            while beside != Beside::Nothing && !stop.load(Ordering::Relaxed) {
+                let t = Instant::now();
+                if beside == Beside::Writer {
+                    write(db, &mut rng, a.nodes);
+                    times.push(t.elapsed());
+                    continue;
+                }
+                let mut tx = db.begin_transaction().expect("begin");
+                let id = rng.next(a.nodes) as i64;
+                tx.execute("MATCH (n) WHERE id(n) = $a SET n.seen = 1", params! { "a" => id }).expect("write");
+                std::thread::sleep(HOLD);
+                tx.commit().expect("commit");
+                times.push(t.elapsed());
+                std::thread::sleep(HOLD);
+            }
+            times
+        });
+        std::thread::sleep(Duration::from_secs(a.secs));
+        stop.store(true, Ordering::Relaxed);
+        let reads: Vec<Duration> = workers.into_iter().flat_map(|w| w.join().expect("reader")).collect();
+        (reads, writer.join().expect("writer"))
+    });
+    let window = start.elapsed();
+    let (what, unit) = match beside {
+        Beside::Nothing => ("alone", ""),
+        Beside::Writer => ("next to a writer", "writes"),
+        Beside::Transactions => ("next to open transactions", "commits"),
+    };
+    println!("{readers} reader(s) {what}");
+    report("reads", reads, window);
+    if beside != Beside::Nothing {
+        report(unit, writes, window);
+    }
+}
+
 /// Copies the data directory of an open database, as a crash would leave it,
 /// and times opening the copy.
 fn time_recovery(dir: &Path, name: &str) -> mygraph::Result<()> {
@@ -310,6 +397,16 @@ fn main() -> mygraph::Result<()> {
         }
     );
     load(&db, &a)?;
+
+    if a.contention {
+        println!("\n-- readers next to writes, {} s each", a.secs);
+        for beside in [Beside::Nothing, Beside::Writer, Beside::Transactions] {
+            for readers in [1, 8, 32] {
+                contention(&db, &a, readers, beside);
+            }
+        }
+        return Ok(());
+    }
 
     println!("\n-- queries");
     time_query(&db, "MATCH (n) RETURN n LIMIT 10", "MATCH (n) RETURN n LIMIT 10")?;
