@@ -114,7 +114,8 @@ cargo run -p mygraph-server -- start --port 6660 --data ./data
 
 This listens on 127.0.0.1 only. Add `--host 0.0.0.0` to accept remote
 connections. Without `--data` all data is kept in memory and is lost when
-the server stops.
+the server stops. Queries use every processor by default; `--threads N`
+sets a lower limit.
 
 No authentication is needed. `AUTH` is accepted but not checked.
 
@@ -407,6 +408,7 @@ on its own, a `CALL` returns every column):
 | `db.propertyKeys()` | `propertyKey` |
 | `db.indexes()` | `name`, `label`, `property`, `entries` |
 | `db.constraints()` | `name`, `type`, `label`, `property` |
+| `db.strategy()` | `tier`, `nodes`, `relationships`, `threads`, `parallelQueries`, `reason` (see [Large graphs](#large-graphs)) |
 | `dbms.procedures()` | `name`, `signature`, `description` |
 
 > [!WARNING]
@@ -530,9 +532,41 @@ weight on the path, or a lighter (or missing, or invalid) weight anywhere.
 Other changes keep it, so repeated searches stay fast while the graph is
 being updated, and results are always the same as without the cache.
 
+### Large graphs
+
+The engine chooses how to run by the size of the schema (nodes plus
+relationships) and the work it measures. There is nothing to configure, and
+results are the same either way:
+
+| Size | Reads |
+|---|---|
+| `small`: under 10,000 | One thread: starting others costs more than it saves |
+| `medium`: from 10,000 | A read still running after 0.25 ms is split between threads; index lookups and short traversals end before that |
+| `large`: from 5,000,000 | The same |
+
+- Queries that write, that stop early at a `LIMIT`, or that start with a
+  `shortestPath` use one thread. All connections share the limit of
+  threads, so concurrent queries do not overload the machine.
+- A search is split by its start nodes, or by the relationships of its only
+  start node. A traversal from a node with one or two relationships gains
+  little or nothing.
+- At any size, `MATCH (a)-[:T*1..6]->(b) RETURN DISTINCT b` and
+  `count(DISTINCT b)` visit each reachable node once instead of following
+  every path, whose number can grow exponentially. This needs a single
+  relationship pattern in the `MATCH`, a minimum length of 0 or 1, and no use
+  of the relationships or the path.
+- A checkpoint writes the whole database, so on disk it waits until the WAL is
+  as large as the last snapshot (at least 64 MiB, at most 1 GiB). Recovery
+  after a crash reads that WAL. `Config::checkpoint_wal_bytes(n)` sets a
+  fixed size.
+
+`CALL db.strategy()` shows the current choice. `Config::threads(n)`, or
+`--threads N` in the server, limits the threads, and `Config::adaptive(false)`
+turns off the split reads and the checkpoint spacing.
+
 ## Status
 
-Current version: **v0.5**.
+Current version: **v0.6**.
 
 | Area | Implemented |
 |---|---|
@@ -542,7 +576,7 @@ Current version: **v0.5**.
 | Constraints | Unique and not-null constraints on a node label and property (`CREATE CONSTRAINT ... REQUIRE n.p IS UNIQUE` / `IS NOT NULL`, `DROP CONSTRAINT`, `SHOW CONSTRAINTS`), checked at the end of each statement |
 | Indexes and planning | Label and relationship-type indexes; property indexes for equality and ranges (`CREATE INDEX FOR (n:L) ON (n.p)` or `CREATE INDEX ON :L(p)`, `DROP INDEX`, `SHOW INDEXES`), used by inline properties, `WHERE n.p = x`, `IN`, `<`, `<=`, `>`, `>=` and `STARTS WITH`; `id(n) = x` and `id(r) = x` lookups; each path starts from its most selective node or relationship and `WHERE` is checked as soon as its variables are bound |
 | Paths | Bidirectional breadth-first `shortestPath`, weighted `shortestPath(..., {weight: 'p'})` (bidirectional Dijkstra), `allShortestPaths`; per-schema cache of path searches with change-based invalidation |
-| Transactions | Auto-commit per statement; explicit transactions with commit/rollback (rollback on drop); statement-level atomicity; read-only scripts run concurrently |
+| Transactions | Auto-commit per statement; explicit transactions with commit/rollback (rollback on drop); statement-level atomicity; read-only scripts run concurrently, and long reads on larger graphs use several threads |
 | Storage | WAL (CRC32, fsync on commit) + snapshot checkpoints, crash recovery, torn-write detection, exclusive directory lock |
 | API | Embedded `Database::in_memory()` / `Database::open(path_or_config)`, `params!` |
 | CLI | `mygraph shell` / `mygraph query`, embedded or connected to a server |
@@ -564,6 +598,8 @@ cargo run -p mygraph --example embedded         # embedded example
 cargo run --release -p mygraph --example bench        # latency benchmark
 cargo run --release -p mygraph --example tree_volume  # 1M-node tree: load time and memory
 cargo run --release -p mygraph --example bench_mixed  # mixed read/write load, hubs, recovery (--data DIR)
+cargo run --release -p mygraph --example bench_adaptive  # strategies by graph size, to choose the thresholds
+python3 python/bench/strategy.py run --out new.json   # the same through a running server; `compare` two results
 cargo run -p mygraph-cli -- shell --data ./data # embedded shell on disk
 cargo run -p mygraph-server -- start --port 6660 --data ./data
 python3 python/examples/crud.py                 # needs the server above
@@ -713,8 +749,8 @@ inverted, the undo log used for rollback.
 - **Concurrency:** one reader-writer lock per instance. Read-only scripts
   share it, so each sees a consistent graph; scripts that write, DDL and
   explicit transactions hold it alone until they finish. MVCC is Phase 5.
-- **Checkpoints** happen when the WAL reaches a size threshold (default
-  64 MiB), when `checkpoint()` is called, and on close. They are not time-based
+- **Checkpoints** happen when the WAL reaches a size threshold (the
+  size of the last snapshot, between 64 MiB and 1 GiB), when `checkpoint()` is called, and on close. They are not time-based
   yet.
 - **`Value::Map`** uses `BTreeMap` (not `HashMap`) so iteration order and the
   binary encoding are deterministic.

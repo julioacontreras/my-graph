@@ -1,4 +1,4 @@
-//! `mygraph-server start [--host HOST] [--port PORT] [--data DIR]`
+//! `mygraph-server start [--host HOST] [--port PORT] [--data DIR] [--threads N]`
 //!
 //! Without `--data` the instance is in-memory.
 
@@ -6,12 +6,13 @@ use std::net::TcpListener;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use mygraph::Database;
+use mygraph::{Config, Database};
 
 const USAGE: &str = "usage:
-  mygraph-server start [--host HOST] [--port PORT] [--data DIR]
+  mygraph-server start [--host HOST] [--port PORT] [--data DIR] [--threads N]
 
-defaults: --host 127.0.0.1 --port 6660, in-memory without --data";
+defaults: --host 127.0.0.1 --port 6660, in-memory without --data,
+--threads (most threads that queries use) the number of processors";
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
@@ -19,6 +20,7 @@ fn main() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     }
+    let mut config = Config::default();
     let (mut host, mut port, mut data) = ("127.0.0.1".to_string(), 6660u16, None::<String>);
     while let Some(a) = args.next() {
         let value = match a.as_str() {
@@ -26,7 +28,7 @@ fn main() -> ExitCode {
                 println!("{USAGE}");
                 return ExitCode::SUCCESS;
             }
-            "--host" | "--port" | "--data" => match args.next() {
+            "--host" | "--port" | "--data" | "--threads" => match args.next() {
                 Some(v) => v,
                 None => {
                     eprintln!("{a} needs a value\n{USAGE}");
@@ -47,15 +49,21 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
+            "--threads" => match value.parse() {
+                Ok(n) if n > 0 => config = config.threads(n),
+                _ => {
+                    eprintln!("invalid number of threads `{value}`");
+                    return ExitCode::from(2);
+                }
+            },
             _ => data = Some(value),
         }
     }
 
-    let db = match &data {
-        Some(dir) => Database::open(dir.as_str()),
-        None => Database::in_memory(),
-    };
-    let db = match db {
+    if let Some(dir) = &data {
+        config = config.storage_path(dir);
+    }
+    let db = match Database::open(config) {
         Ok(db) => Arc::new(db),
         Err(e) => {
             eprintln!("error: {e}");

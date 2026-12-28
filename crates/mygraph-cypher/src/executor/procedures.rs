@@ -3,7 +3,7 @@
 //! Every built-in procedure only reads, so a query with `CALL` can still run
 //! as a read-only query.
 
-use mygraph_core::Result;
+use mygraph_core::{Result, Tier};
 
 use super::eval::{Env, Val};
 
@@ -85,6 +85,35 @@ pub(crate) const PROCEDURES: &[Procedure] = &[
         arity: 0,
         outputs: &["relationshipType"],
         run: |env, _| Ok(strings(env.graph.rel_type_names())),
+    },
+    Procedure {
+        name: "db.strategy",
+        signature: "db.strategy() :: (tier, nodes, relationships, threads, parallelQueries, reason)",
+        description: "Shows how the size of the current schema decides the way its queries run.",
+        arity: 0,
+        outputs: &["tier", "nodes", "relationships", "threads", "parallelQueries", "reason"],
+        run: |env, _| {
+            let (g, t) = (env.graph, env.tuning);
+            let tier = g.tier(t);
+            let parallel = tier > Tier::Small && t.threads > 1;
+            let reason = if t.medium == usize::MAX {
+                "adaptive strategies are off".to_string()
+            } else if tier == Tier::Small {
+                format!("reads use one thread below {} nodes plus relationships", t.medium)
+            } else if !parallel {
+                "limited to one thread".to_string()
+            } else {
+                format!("reads are split between threads after {} us", t.parallel_after.as_micros())
+            };
+            Ok(vec![vec![
+                Val::Str(tier.to_string()),
+                Val::Int(g.node_count() as i64),
+                Val::Int(g.relationship_count() as i64),
+                Val::Int(if parallel { t.threads as i64 } else { 1 }),
+                Val::Int(g.strategy().parallel_queries() as i64),
+                Val::Str(reason),
+            ]])
+        },
     },
     Procedure {
         name: "dbms.procedures",

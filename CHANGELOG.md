@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.6.0
+
+The engine adapts to the size of the graph, and large scans, traversals and
+loads are several times faster. Measured against 0.5.0 on 6 processors:
+
+| | 0.5.0 | 0.6.0 |
+|---|---|---|
+| Tree of 1M nodes: count every descendant of the root | 273 ms | 11.5 ms |
+| Same, grouped by level | 618 ms | 88 ms |
+| Count 1M nodes by level | 963 ms | 84 ms |
+| Load 111,000 relationships, indexing a list from every row | 21.3 s, 4.9 GB | 0.6 s, 109 MB |
+| 95% reads and 5% writes, 4 threads | 193,000 reads/s | 255,000 reads/s |
+
+Index lookups and small graphs are as fast as before or faster.
+
+Upgrade notes: the snapshot, WAL and protocol formats are unchanged. The order
+of rows without `ORDER BY` can differ from 0.5 in queries that return the
+`DISTINCT` nodes reached by a variable-length relationship.
+
+### Added
+
+- Reads on graphs with 10,000 nodes plus relationships or more are split
+  between threads when they take over 0.25 ms. Results and their order are the
+  same as with one thread. `Config::threads(n)` and `mygraph-server --threads N`
+  limit the threads.
+- `CALL db.strategy()` shows the size class of the schema, the threads and how
+  many queries were split. `Config::adaptive(false)` turns the split reads and
+  the checkpoint spacing off.
+- Benchmark `examples/bench_adaptive.rs`: every strategy on graphs of growing
+  size. `python/bench/strategy.py`: the same through the server, on both sides
+  of every threshold; it checks the strategy used and compares two versions.
+  `examples/tree_volume.rs --collect` loads relationships from a list.
+
+### Changed
+
+- `MATCH (a)-[:T*1..k]->(b)` followed by `DISTINCT`, `count(DISTINCT b)` or
+  another aggregate that ignores repeated values visits each node once instead
+  of following every path, if the path itself is not used. On graphs with
+  cycles this goes from exponential to linear time.
+- Rows are compact and share their lists and maps, and aggregates no longer
+  store the matches first. Loads that index a list from every row
+  (`WITH collect(n) AS ns UNWIND $rows AS r ... ns[r.s]`) no longer copy it
+  each time.
+- Automatic checkpoints wait until the WAL is as large as the last snapshot, at
+  least 64 MiB and at most 1 GiB. Before, the whole database was written every
+  64 MiB. Recovery after a crash of a large database can take longer; set
+  `Config::checkpoint_wal_bytes` for a fixed size.
+
 ## 0.5.0
 
 Range indexes, faster `LIMIT` and deletes, and a database that no longer

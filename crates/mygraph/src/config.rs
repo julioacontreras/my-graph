@@ -13,7 +13,9 @@ pub struct Config {
     pub(crate) storage_path: Option<PathBuf>,
     pub(crate) cache_size_mb: usize,
     pub(crate) sync_on_commit: bool,
-    pub(crate) checkpoint_wal_bytes: u64,
+    /// `None`: chosen by [`Config::checkpoint_at`].
+    checkpoint_wal_bytes: Option<u64>,
+    adaptive: bool,
     pub(crate) path_cache_entries: usize,
     pub(crate) tuning: Tuning,
 }
@@ -24,7 +26,8 @@ impl Default for Config {
             storage_path: None,
             cache_size_mb: 1024,
             sync_on_commit: true,
-            checkpoint_wal_bytes: 64 * 1024 * 1024,
+            checkpoint_wal_bytes: None,
+            adaptive: true,
             path_cache_entries: mygraph_core::DEFAULT_PATH_CACHE_ENTRIES,
             tuning: Tuning::default(),
         }
@@ -52,10 +55,20 @@ impl Config {
         self
     }
 
-    /// WAL size that triggers an automatic checkpoint (default 64 MiB).
+    /// WAL size that triggers an automatic checkpoint. By default, the size of
+    /// the last snapshot, but at least 64 MiB and at most 1 GiB: a checkpoint
+    /// writes the whole database, so a large one waits for more changes. A
+    /// larger WAL takes longer to recover after a crash.
     pub fn checkpoint_wal_bytes(mut self, bytes: u64) -> Self {
-        self.checkpoint_wal_bytes = bytes;
+        self.checkpoint_wal_bytes = Some(bytes);
         self
+    }
+
+    /// WAL size that triggers a checkpoint after a snapshot of `snapshot` bytes.
+    pub(crate) fn checkpoint_at(&self, snapshot: u64) -> u64 {
+        const MIB: u64 = 1024 * 1024;
+        let most = if self.adaptive { 1024 * MIB } else { 64 * MIB };
+        self.checkpoint_wal_bytes.unwrap_or(snapshot.clamp(64 * MIB, most))
     }
 
     /// Shortest-path searches remembered per schema (default 10,000; 0
@@ -66,10 +79,12 @@ impl Config {
         self
     }
 
-    /// Whether larger graphs use strategies that do not pay off on small ones,
-    /// such as splitting long reads between threads (default `true`). Results
-    /// are the same either way. `CALL db.strategy()` shows what is in use.
+    /// Whether larger graphs use strategies that do not pay off on small ones
+    /// (default `true`): long reads are split between threads, and checkpoints
+    /// are spaced by the size of the snapshot. Results are the same either way.
+    /// `CALL db.strategy()` shows what is in use.
     pub fn adaptive(mut self, adaptive: bool) -> Self {
+        self.adaptive = adaptive;
         let threads = self.tuning.threads;
         self.tuning = Tuning { threads, ..if adaptive { Tuning::default() } else { Tuning::off() } };
         self
@@ -129,5 +144,26 @@ impl From<PathBuf> for Config {
 impl From<&PathBuf> for Config {
     fn from(p: &PathBuf) -> Self {
         Config::default().storage_path(p.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkpoints_are_spaced_by_the_snapshot() {
+        const MIB: u64 = 1024 * 1024;
+        let auto = Config::default();
+        assert_eq!([0, 200 * MIB, 5000 * MIB].map(|s| auto.checkpoint_at(s)), [64 * MIB, 200 * MIB, 1024 * MIB]);
+        assert_eq!(Config::default().adaptive(false).checkpoint_at(200 * MIB), 64 * MIB);
+        assert_eq!(Config::default().checkpoint_wal_bytes(7).checkpoint_at(200 * MIB), 7);
+    }
+
+    #[test]
+    fn threads_and_adaptive_combine_in_any_order() {
+        let (a, b) = (Config::default().threads(3).adaptive(false), Config::default().adaptive(false).threads(3));
+        assert_eq!(a.tuning, b.tuning);
+        assert_eq!(Config::default().threads(0).tuning.threads, 1);
     }
 }

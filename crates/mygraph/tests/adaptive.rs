@@ -265,3 +265,27 @@ fn reachable_nodes_in_a_dense_graph() {
         assert_eq!(db.execute(q, Params::new()).unwrap().rows, [[Value::Integer(n)]], "{q}");
     }
 }
+
+#[test]
+fn db_strategy_shows_what_is_in_use() {
+    let show = |db: &Database| {
+        let r = db.execute("CALL db.strategy()", Params::new()).unwrap();
+        assert_eq!(r.columns, ["tier", "nodes", "relationships", "threads", "parallelQueries", "reason"]);
+        r.rows[0].clone()
+    };
+    let tuning = Tuning { medium: 100, large: 200, threads: 4, parallel_after: Duration::ZERO };
+    let db = open(tuning);
+    let expect = |count: i64, tier: &str, threads: i64, parallel: i64| {
+        db.execute("UNWIND range(1, $n) AS i CREATE (:N {i: i})", params! { "n" => count }).unwrap();
+        db.execute("MATCH (n:N) RETURN count(n)", Params::new()).unwrap();
+        let row = show(&db);
+        assert_eq!([&row[0], &row[3], &row[4]], [&Value::from(tier), &Value::from(threads), &Value::from(parallel)]);
+    };
+    expect(50, "small", 1, 0);
+    expect(50, "medium", 4, 1);
+    expect(100, "large", 4, 2);
+    db.execute("MATCH (n:N) WHERE n.i > 25 DELETE n", Params::new()).unwrap();
+    assert_eq!(show(&db)[0], Value::from("medium")); // 100 nodes are left
+    let off = Database::open(Config::default().adaptive(false)).unwrap();
+    assert_eq!(show(&off)[5], Value::from("adaptive strategies are off"));
+}

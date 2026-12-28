@@ -50,8 +50,14 @@ pub struct Store {
     root: PathBuf,
     wal: Wal,
     last_lsn: u64,
+    snapshot_size: u64,
     recovery: RecoveryInfo,
     _lock: File,
+}
+
+/// Only used to decide when to write the next one, so an error is no problem.
+fn snapshot_size(root: &Path) -> u64 {
+    fs::metadata(root.join("snapshot.dat")).map_or(0, |m| m.len())
 }
 
 impl Store {
@@ -92,7 +98,8 @@ impl Store {
         }
         let recovery =
             RecoveryInfo { snapshot_lsn, replayed_records: replayed, truncated_wal_bytes: wal.truncated_bytes() };
-        Ok((Store { root: root.to_path_buf(), wal, last_lsn, recovery, _lock: lock }, catalog))
+        let snapshot_size = snapshot_size(root);
+        Ok((Store { root: root.to_path_buf(), wal, last_lsn, snapshot_size, recovery, _lock: lock }, catalog))
     }
 
     /// Durably records one committed transaction.
@@ -110,11 +117,17 @@ impl Store {
     /// record) and truncates the WAL.
     pub fn checkpoint(&mut self, catalog: &Catalog) -> Result<()> {
         snapshot::write(&self.root.join("snapshot.dat"), catalog, self.last_lsn)?;
+        self.snapshot_size = snapshot_size(&self.root);
         self.wal.reset()
     }
 
     pub fn wal_size(&self) -> u64 {
         self.wal.size()
+    }
+
+    /// Bytes of the last snapshot; 0 if there is none.
+    pub fn snapshot_size(&self) -> u64 {
+        self.snapshot_size
     }
 
     pub fn last_lsn(&self) -> u64 {

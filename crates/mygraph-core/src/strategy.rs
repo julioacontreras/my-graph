@@ -53,10 +53,10 @@ pub struct Tuning {
 impl Default for Tuning {
     fn default() -> Self {
         Tuning {
-            medium: 100_000,
+            medium: 10_000,
             large: 5_000_000,
             threads: std::thread::available_parallelism().map_or(1, usize::from),
-            parallel_after: Duration::from_micros(500),
+            parallel_after: Duration::from_micros(250),
         }
     }
 }

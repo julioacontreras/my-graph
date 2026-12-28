@@ -300,7 +300,7 @@ impl Inner {
     }
 
     fn maybe_checkpoint(&mut self) -> Result<()> {
-        let due = self.store.as_ref().is_some_and(|s| s.wal_size() >= self.config.checkpoint_wal_bytes);
+        let due = self.store.as_ref().is_some_and(|s| s.wal_size() >= self.config.checkpoint_at(s.snapshot_size()));
         if due {
             self.checkpoint()?;
         }
