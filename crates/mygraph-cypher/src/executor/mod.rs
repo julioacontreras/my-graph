@@ -868,6 +868,9 @@ fn as_match(clause: &Clause) -> Option<Match<'_>> {
 ///   discards.
 /// - The search recurses for each element of the patterns.
 fn joinable(clauses: &[Clause], row: &Row) -> usize {
+    if !matches!(clauses.get(1), Some(Clause::Match { optional: false, .. })) {
+        return 1; // the usual case, without looking further
+    }
     let mut local: HashSet<Name> = HashSet::new();
     let mut path_names: HashSet<Name> = HashSet::new();
     let mut depth = 0;

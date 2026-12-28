@@ -690,10 +690,11 @@ impl<'e, 'g> Matcher<'e, 'g> {
             // two bound nodes goes first: it only discards or repeats what is
             // bound, while another could multiply it. Then, the written order.
             let mut best = ((usize::MAX, true), 0, 0);
+            let several = remaining.len() > 1;
             for (pi, (_, p)) in remaining.iter().enumerate() {
                 let len = p.steps.len();
                 let is_bound = |np: &NodePattern| np.variable.as_ref().is_some_and(|v| bound.contains(v));
-                let open = !(is_bound(&p.start) && is_bound(node_at(p, len)));
+                let open = several && !(is_bound(&p.start) && is_bound(node_at(p, len)));
                 for i in 0..=len {
                     if p.name.is_some() && i != 0 && i != len {
                         continue; // named paths are never split
@@ -1185,7 +1186,10 @@ impl<'e, 'g> Matcher<'e, 'g> {
         out: &mut dyn Sink,
     ) -> Result<()> {
         let bound = row.len();
-        let clause = self.plan.pats[pi].clause;
+        let planned = &self.plan.pats[pi];
+        let clause = planned.clause;
+        // after the last step the row is complete, and nobody reads `used`
+        let last = pi + 1 == self.plan.pats.len() && step + 1 == planned.pat.steps.len() && planned.written.is_none();
         for &(rid, other) in edges {
             if out.full() {
                 break;
@@ -1203,9 +1207,13 @@ impl<'e, 'g> Matcher<'e, 'g> {
             if self.bind(row, &st.rel.variable, Val::Rel(rid))?
                 && self.bind(row, &st.node.variable, Val::Node(other))?
             {
-                used[clause].push(rid);
-                self.expand(pi, step + 1, other, row, used, out)?;
-                used[clause].pop();
+                if last {
+                    out.push(row)?;
+                } else {
+                    used[clause].push(rid);
+                    self.expand(pi, step + 1, other, row, used, out)?;
+                    used[clause].pop();
+                }
             }
             row.truncate(bound);
         }
@@ -1458,6 +1466,10 @@ impl<'e, 'g> Matcher<'e, 'g> {
                     if !self.bind(row, &rp.variable, list)?
                         || !self.bind(row, &p.name, Val::path(nodes, rels.clone()))?
                     {
+                        continue;
+                    }
+                    if pi + 1 == self.plan.pats.len() {
+                        out.push(row)?;
                         continue;
                     }
                     let before = used[clause].len();
