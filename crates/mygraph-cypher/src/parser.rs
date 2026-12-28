@@ -723,6 +723,59 @@ impl Parser<'_> {
         Ok(PathPattern { name, shortest, weight, start, steps })
     }
 
+    /// Whether the `(` of an expression starts a path pattern: a node followed
+    /// by a relationship and another `(`. It only looks at the tokens ahead,
+    /// since parsing nested parentheses twice would take exponential time.
+    /// `(a) - 1`, `(a) < -1` and `(a) - [1][0]` stay arithmetic.
+    fn at_pattern(&self) -> bool {
+        let is = |i: usize, t: &Tok| self.toks.get(i).is_some_and(|x| x.tok == *t);
+        let is_name = |i: usize| matches!(self.toks.get(i).map(|x| &x.tok), Some(Tok::Ident(_) | Tok::QuotedIdent(_)));
+        let mut i = self.pos + 1;
+        i += usize::from(is_name(i));
+        while is(i, &Tok::Colon) && is_name(i + 1) {
+            i += 2;
+        }
+        if is(i, &Tok::LBrace) {
+            i = self.after_group(i);
+        } else if matches!(self.toks.get(i).map(|x| &x.tok), Some(Tok::Param(_))) {
+            i += 1;
+        }
+        if !is(i, &Tok::RParen) {
+            return false;
+        }
+        i += 1;
+        i += usize::from(is(i, &Tok::Lt));
+        if !is(i, &Tok::Minus) {
+            return false;
+        }
+        i += 1;
+        if is(i, &Tok::LBracket) {
+            i = self.after_group(i);
+        }
+        if !is(i, &Tok::Minus) {
+            return false;
+        }
+        i += 1;
+        i += usize::from(is(i, &Tok::Gt));
+        is(i, &Tok::LParen)
+    }
+
+    /// The position after the bracket that closes the one at `open`.
+    fn after_group(&self, open: usize) -> usize {
+        let mut depth = 0;
+        for (i, t) in self.toks.iter().enumerate().skip(open) {
+            match t.tok {
+                Tok::LParen | Tok::LBracket | Tok::LBrace => depth += 1,
+                Tok::RParen | Tok::RBracket | Tok::RBrace => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                return i + 1;
+            }
+        }
+        self.toks.len()
+    }
+
     /// `{weight: 'property'}` after the pattern of a shortest path. Returns the
     /// property name.
     fn shortest_options(&mut self) -> Result<String> {
@@ -768,7 +821,12 @@ impl Parser<'_> {
 
     fn properties(&mut self) -> Result<Option<Expr>> {
         match self.peek() {
-            Tok::LBrace => Ok(Some(self.map_literal()?)),
+            Tok::LBrace => {
+                let before = self.height; // of the maps earlier in the pattern
+                let map = self.map_literal()?;
+                self.height = self.height.max(before);
+                Ok(Some(map))
+            }
             Tok::Param(p) => {
                 let p = p.clone();
                 self.advance();
@@ -1130,6 +1188,11 @@ impl Parser<'_> {
             Tok::Param(p) => {
                 self.advance();
                 Ok(Expr::Parameter(p))
+            }
+            Tok::LParen if self.at_pattern() => {
+                let p = self.path()?;
+                self.grow(self.height)?;
+                Ok(Expr::Pattern(Box::new(p)))
             }
             Tok::LParen => {
                 self.advance();

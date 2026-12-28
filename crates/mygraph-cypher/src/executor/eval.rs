@@ -9,7 +9,7 @@ use mygraph_core::{Graph, MyGraphError, NodeId, RelId, Result, Tuning, Value, MA
 use regex::Regex;
 
 use crate::ast::{is_aggregate_function, BinaryOp, Expr, Name, UnaryOp};
-use crate::executor::functions;
+use crate::executor::{functions, matcher};
 use crate::limits::Meter;
 
 /// Executor-internal value. Unlike [`Value`], nodes and relationships are
@@ -609,6 +609,7 @@ impl Env<'_> {
                 }
                 default.as_ref().map_or(Ok(Val::Null), |d| self.eval(d, row))
             }
+            Expr::Pattern(p) => matcher::exists(self, p, row).map(Val::Bool),
             Expr::Property(..)
             | Expr::Index(..)
             | Expr::Unary(..)

@@ -254,6 +254,18 @@ impl PathPattern {
         }
         vars
     }
+
+    /// The inline property maps of its nodes and relationships.
+    pub fn properties(&self) -> impl Iterator<Item = &Expr> {
+        std::iter::once(&self.start.properties)
+            .chain(self.steps.iter().flat_map(|(r, n)| [&r.properties, &n.properties]))
+            .flatten()
+    }
+
+    /// How deep the search for it recurses, at most.
+    pub(crate) fn elements(&self) -> usize {
+        1 + self.steps.len()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -352,11 +364,25 @@ pub enum Expr {
     Map(Vec<(String, Expr)>),
     Unary(UnaryOp, Box<Expr>),
     Binary(BinaryOp, Box<Expr>, Box<Expr>),
-    IsNull { expr: Box<Expr>, negated: bool },
+    IsNull {
+        expr: Box<Expr>,
+        negated: bool,
+    },
     HasLabels(Box<Expr>, Vec<String>),
-    FunctionCall { name: String, args: Vec<Expr>, distinct: bool },
+    FunctionCall {
+        name: String,
+        args: Vec<Expr>,
+        distinct: bool,
+    },
     CountStar,
-    Case { operand: Option<Box<Expr>>, branches: Vec<(Expr, Expr)>, default: Option<Box<Expr>> },
+    Case {
+        operand: Option<Box<Expr>>,
+        branches: Vec<(Expr, Expr)>,
+        default: Option<Box<Expr>>,
+    },
+    /// `(a)-[:R]->(b)` as a condition: whether the pattern has a match with
+    /// the variables it uses, which are all bound. Only in `WHERE`.
+    Pattern(Box<PathPattern>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -408,7 +434,8 @@ impl Expr {
         found
     }
 
-    /// Pre-order traversal of the expression tree.
+    /// Pre-order traversal of the expression tree. The variables of a pattern
+    /// are visited as [`Expr::Variable`]s.
     pub fn walk(&self, f: &mut dyn FnMut(&Expr)) {
         f(self);
         match self {
@@ -432,6 +459,10 @@ impl Expr {
                 if let Some(d) = default {
                     d.walk(f);
                 }
+            }
+            Expr::Pattern(p) => {
+                p.variables().into_iter().for_each(|v| f(&Expr::Variable(v.clone())));
+                p.properties().for_each(|e| e.walk(f));
             }
         }
     }

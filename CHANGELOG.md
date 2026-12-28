@@ -4,6 +4,9 @@
 
 ### Added
 
+- Patterns as conditions in `WHERE`: `WHERE NOT (a)-[:KNOWS]->(b)`. As in other
+  Cypher databases, `(a) - -(b)` is now the pattern `(a)--(b)` and no longer a
+  double minus.
 - Limits per query, off by default: `Config::query_timeout` and
   `Config::query_max_rows`, or `--query-timeout SECONDS` and
   `--query-max-rows N` in the server. A statement beyond a limit is undone and

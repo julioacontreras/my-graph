@@ -108,6 +108,14 @@ fn large_patterns() {
         let shortest: String =
             (0..149).map(|i| format!(", shortestPath((:C {{i: {i}}})-[*..1]->(:C {{i: {}}}))", i + 1)).collect();
         assert_eq!(value(&db, &format!("MATCH (:C {{i: 5}}){shortest} RETURN 1")), Value::from(1));
+        // a pattern in the condition, nested, at the end of a long search
+        let cond = |n: usize| {
+            let (open, close) = ("(".repeat(95), ")".repeat(95));
+            let path = "-[:N]->()".repeat(n - 1);
+            format!("MATCH (:C {{i: 0}}){}-[:N]->(x) WHERE {open}(x){path}{close} RETURN x.i", "-[:N]->()".repeat(149))
+        };
+        assert_eq!(value(&db, &cond(149)), Value::from(150));
+        assert!(matches!(fails(&db, &cond(150)), MyGraphError::Semantic(_)));
         // CREATE does not recurse, so it has no limit
         db.execute(&format!("CREATE (:Z){}", ", (:Z)".repeat(5_000)), params! {}).unwrap();
         assert_eq!(value(&db, "MATCH (z:Z) RETURN count(z)"), Value::from(5_001));

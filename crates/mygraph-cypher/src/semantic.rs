@@ -10,9 +10,23 @@ use crate::ast::*;
 /// Matching recurses once for each, and running out of stack aborts the process.
 pub const MAX_PATTERN_ELEMENTS: usize = 300;
 
+/// How deep a search for `patterns` recurses, at most. The patterns in `filter`
+/// are matched one at a time, in the middle of the search.
+pub(crate) fn search_depth(patterns: &[PathPattern], filter: Option<&Expr>) -> usize {
+    let mut largest = 0;
+    if let Some(f) = filter {
+        f.walk(&mut |e| {
+            if let Expr::Pattern(p) = e {
+                largest = largest.max(p.elements());
+            }
+        });
+    }
+    patterns.iter().map(PathPattern::elements).sum::<usize>() + largest
+}
+
 /// Checks the size of patterns that are matched against the graph.
-fn check_pattern_size(patterns: &[PathPattern]) -> Result<()> {
-    let elements: usize = patterns.iter().map(|p| 1 + p.steps.len()).sum();
+fn check_pattern_size(patterns: &[PathPattern], filter: Option<&Expr>) -> Result<()> {
+    let elements = search_depth(patterns, filter);
     if elements > MAX_PATTERN_ELEMENTS {
         return Err(MyGraphError::Semantic(format!(
             "the pattern has {elements} paths and relationships, more than the {MAX_PATTERN_ELEMENTS} supported; \
@@ -56,7 +70,7 @@ fn check_single(q: &SingleQuery) -> Result<Option<Vec<Name>>> {
     for clause in &q.clauses {
         match clause {
             Clause::Match { patterns, filter, .. } => {
-                check_pattern_size(patterns)?;
+                check_pattern_size(patterns, filter.as_ref())?;
                 for p in patterns {
                     for v in p.variables() {
                         scope.insert(v.clone());
@@ -64,7 +78,7 @@ fn check_single(q: &SingleQuery) -> Result<Option<Vec<Name>>> {
                 }
                 check_patterns(patterns, &scope)?;
                 if let Some(f) = filter {
-                    check_expr(f, &scope, false)?;
+                    check_filter(f, &scope)?;
                 }
             }
             Clause::Create { patterns } => {
@@ -103,7 +117,7 @@ fn check_single(q: &SingleQuery) -> Result<Option<Vec<Name>>> {
                 check_patterns(patterns, &scope)?;
             }
             Clause::Merge { pattern, on_create, on_match } => {
-                check_pattern_size(std::slice::from_ref(pattern))?;
+                check_pattern_size(std::slice::from_ref(pattern), None)?;
                 check_merge_pattern(pattern, &scope)?;
                 check_patterns(std::slice::from_ref(pattern), &scope)?;
                 for v in pattern.variables() {
@@ -126,7 +140,7 @@ fn check_single(q: &SingleQuery) -> Result<Option<Vec<Name>>> {
                     }
                 }
                 if let Some(f) = filter {
-                    check_expr(f, &scope, false)?;
+                    check_filter(f, &scope)?;
                 }
             }
             Clause::Remove { items } => {
@@ -150,7 +164,7 @@ fn check_single(q: &SingleQuery) -> Result<Option<Vec<Name>>> {
             Clause::With { projection, filter } => {
                 scope = check_projection(projection, &scope)?;
                 if let Some(f) = filter {
-                    check_expr(f, &scope, false)?;
+                    check_filter(f, &scope)?;
                 }
             }
             Clause::Return(projection) => {
@@ -251,9 +265,7 @@ fn check_var(v: &Name, scope: &HashSet<Name>) -> Result<()> {
 
 fn check_patterns(patterns: &[PathPattern], scope: &HashSet<Name>) -> Result<()> {
     for p in patterns {
-        let props = std::iter::once(&p.start.properties)
-            .chain(p.steps.iter().flat_map(|(r, n)| [&r.properties, &n.properties]));
-        for e in props.flatten() {
+        for e in p.properties() {
             check_expr(e, scope, false)?;
         }
     }
@@ -284,13 +296,36 @@ fn check_projection(p: &Projection, scope: &HashSet<Name>) -> Result<HashSet<Nam
     Ok(out)
 }
 
+/// Checks a `WHERE` condition, the only place for patterns in expressions.
+fn check_filter(e: &Expr, scope: &HashSet<Name>) -> Result<()> {
+    check(e, scope, false, true)
+}
+
 fn check_expr(e: &Expr, scope: &HashSet<Name>, aggregates_allowed: bool) -> Result<()> {
+    check(e, scope, aggregates_allowed, false)
+}
+
+fn check_condition_pattern(p: &PathPattern, scope: &HashSet<Name>) -> Result<()> {
+    if let Some(v) = p.variables().into_iter().find(|v| !scope.contains(*v)) {
+        return Err(MyGraphError::Semantic(format!(
+            "variable `{v}` is not defined; a pattern in WHERE cannot introduce variables"
+        )));
+    }
+    check_pattern_size(std::slice::from_ref(p), None)?;
+    check_patterns(std::slice::from_ref(p), scope)
+}
+
+fn check(e: &Expr, scope: &HashSet<Name>, aggregates_allowed: bool, patterns_allowed: bool) -> Result<()> {
     let mut err = None;
     e.walk(&mut |sub| {
         if err.is_some() {
             return;
         }
         match sub {
+            Expr::Pattern(_) if !patterns_allowed => {
+                err = Some(MyGraphError::Semantic("a pattern can only be a condition in WHERE".into()));
+            }
+            Expr::Pattern(p) => err = check_condition_pattern(p, scope).err(),
             Expr::Variable(v) if !scope.contains(v) => {
                 err = Some(MyGraphError::Semantic(format!("variable `{v}` is not defined")));
             }

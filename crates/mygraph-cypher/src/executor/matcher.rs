@@ -24,7 +24,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use mygraph_core::{
-    Adjacent, Graph, Helpers, IdMap, IdSet, LabelId, NodeId, PathKey, Properties, RelId, Result, Value, ValueRange,
+    Adjacent, Graph, Helpers, IdMap, IdSet, LabelId, MyGraphError, Node, NodeId, PathKey, Properties, RelId, Result,
+    Value, ValueRange,
 };
 
 use crate::ast::*;
@@ -85,6 +86,88 @@ impl Sink for Rows<'_> {
     fn full(&self) -> bool {
         self.rows.len() >= self.max
     }
+}
+
+/// Remembers whether there was any row.
+struct Any(bool);
+
+impl Sink for Any {
+    fn push(&mut self, _: &Row) -> Result<()> {
+        self.0 = true;
+        Ok(())
+    }
+
+    fn full(&self) -> bool {
+        self.0
+    }
+}
+
+/// Whether `p`, a condition, has a match with the variables bound in `row`.
+/// The relationships that the MATCH around it uses can be used again.
+pub(crate) fn exists(env: &Env<'_>, p: &PathPattern, row: &Row) -> Result<bool> {
+    if let Some(found) = adjacent(env, p, row)? {
+        return Ok(found);
+    }
+    // without the hidden variables of the MATCH, which this search names too
+    let row = row.visible();
+    let mut matcher = Matcher::new(env, std::slice::from_ref(p), None, &row);
+    if matches!(&p.steps[..], [(r, _)] if r.variable.is_none() && r.length.is_some_and(|l| l.min <= 1)) {
+        matcher = matcher.reach_only();
+    }
+    let mut any = Any(false);
+    matcher.run(&row, &mut any)?;
+    Ok(any.0)
+}
+
+/// [`exists`] for the usual conditions, `(a)-[:R]->(b)` and `(a)-[:R]->()`,
+/// without planning or allocating. `None` when `p` is not one of them.
+fn adjacent(env: &Env<'_>, p: &PathPattern, row: &Row) -> Result<Option<bool>> {
+    const MAX_TYPES: usize = 4;
+    let [(rel, end)] = &p.steps[..] else { return Ok(None) };
+    if rel.variable.is_some() || rel.length.is_some() || rel.types.len() > MAX_TYPES || p.properties().next().is_some()
+    {
+        return Ok(None);
+    }
+    let g = env.graph;
+    let find = |np: &NodePattern| match np.variable.as_ref().map(|v| row.get(v)) {
+        None => Some(None),
+        Some(Some(Val::Node(id))) => Some(g.node(*id)),
+        Some(_) => None,
+    };
+    // null, a deleted node or another type: left to the matcher
+    let (from, to) = match (find(&p.start), find(end)) {
+        (Some(a), Some(b)) if a.is_some() == p.start.variable.is_some() && b.is_some() == end.variable.is_some() => {
+            (a, b)
+        }
+        _ => return Ok(None),
+    };
+    let has_labels = |n: &Node, np: &NodePattern| np.labels.iter().all(|l| g.node_has_label(n, l));
+    if from.is_some_and(|n| !has_labels(n, &p.start)) || to.is_some_and(|n| !has_labels(n, end)) {
+        return Ok(Some(false));
+    }
+    // look from the bound node with fewer relationships
+    let (near, far, far_pattern, direction) = match (from, to) {
+        (Some(a), Some(b)) if b.degree() < a.degree() => (b, Some(a), &p.start, flip(rel.direction)),
+        (Some(a), b) => (a, b, end, rel.direction),
+        (None, Some(b)) => (b, None, &p.start, flip(rel.direction)),
+        (None, None) => return Ok(None),
+    };
+    let mut types = [None; MAX_TYPES];
+    for (id, name) in types.iter_mut().zip(&rel.types) {
+        *id = g.rel_type_id(name);
+    }
+    let matches = |a: &Adjacent| {
+        (rel.types.is_empty() || types.contains(&Some(a.rel_type)))
+            && match far {
+                Some(n) => a.other == n.id,
+                None => far_pattern.labels.is_empty() || g.node(a.other).is_some_and(|n| has_labels(n, far_pattern)),
+            }
+    };
+    env.meter.work(1 + near.degree())?;
+    Ok(Some(
+        (direction != Direction::Incoming && near.outgoing().iter().any(matches))
+            || (direction != Direction::Outgoing && near.incoming().iter().any(matches)),
+    ))
 }
 
 /// One path of the plan: a written path, possibly reversed or split.
@@ -366,11 +449,7 @@ fn suffix(p: &PathPattern, from: usize) -> PathPattern {
 /// Whether any inline property map uses a variable bound by this MATCH. Such
 /// patterns keep their written order, so the variable is bound before use.
 fn inline_props_depend_on(patterns: &[PathPattern], local: &HashSet<Name>) -> bool {
-    let uses_local = |e: &Option<Expr>| e.as_ref().is_some_and(|e| expr_vars(e).iter().any(|v| local.contains(v)));
-    patterns.iter().any(|p| {
-        uses_local(&p.start.properties)
-            || p.steps.iter().any(|(r, n)| uses_local(&r.properties) || uses_local(&n.properties))
-    })
+    patterns.iter().flat_map(PathPattern::properties).any(|e| expr_vars(e).iter().any(|v| local.contains(v)))
 }
 
 impl<'e, 'g> Matcher<'e, 'g> {
@@ -1156,15 +1235,19 @@ impl<'e, 'g> Matcher<'e, 'g> {
     ) -> Result<()> {
         let g = self.env.graph;
         let any = VarLength { min: 0, max: len.max };
-        let mut take = |n: NodeId| self.reach_var(0, 0, st, any, n, row, &mut Vec::new(), &[], out);
+        // whether `out` needs no more
+        let mut take = |n: NodeId| {
+            self.reach_var(0, 0, st, any, n, row, &mut Vec::new(), &[], out)?;
+            Ok::<_, MyGraphError>(out.full())
+        };
         // The shortest way to any other node repeats no relationship, but going
         // back to the start could: undirected, over the one just followed. A
         // real cycle joins two branches of the search tree, so each node keeps
         // the relationship its branch leaves the start by, and its depth.
         let mut start_pending = len.min > 0;
         let mut branches = (start_pending && st.rel.direction == Direction::Both).then(IdMap::default);
-        if !start_pending {
-            take(start)?;
+        if !start_pending && take(start)? {
+            return Ok(());
         }
         let mut seen = IdSet::default();
         seen.insert(start);
@@ -1179,7 +1262,9 @@ impl<'e, 'g> Matcher<'e, 'g> {
                     let new = seen.insert(other);
                     if new {
                         next.push(other);
-                        take(other)?;
+                        if take(other)? {
+                            return Ok(());
+                        }
                     }
                     if !start_pending {
                         continue;
@@ -1201,7 +1286,9 @@ impl<'e, 'g> Matcher<'e, 'g> {
                     };
                     if closes {
                         start_pending = false;
-                        take(start)?;
+                        if take(start)? {
+                            return Ok(());
+                        }
                     }
                 }
             }

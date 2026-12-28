@@ -350,6 +350,11 @@ MATCH (u:User)-[:KNOWS]->(f) WITH u, count(f) AS friends WHERE friends > 1 RETUR
 // Optional relationships
 MATCH (u:User) OPTIONAL MATCH (u)-[:KNOWS]->(f) RETURN u.name AS name, f.name AS friend
 
+// Patterns as conditions: whether the nodes are related (or not)
+MATCH (a:User {name: 'Alice'})-[:KNOWS]->()-[:KNOWS]->(x)
+WHERE NOT (a)-[:KNOWS]->(x) AND a <> x RETURN DISTINCT x.name AS suggestion
+MATCH (u:User) WHERE NOT (u)--() RETURN u.name AS alone
+
 // Update and delete
 MATCH (u:User {name: 'Bob'}) SET u.age = 26, u:VIP
 MATCH (u:User {name: 'Bob'}) SET u += {city: 'Madrid'} REMOVE u.age
@@ -384,6 +389,11 @@ CREATE DATABASE shop; SHOW DATABASES; USE DATABASE shop; CREATE SCHEMA s1; USE S
 whole string, [`regex` syntax](https://docs.rs/regex/latest/regex/#syntax)), `IS NULL`, `IS NOT NULL`,
 `CASE WHEN ... THEN ... ELSE ... END`. Comments are `//` and `/* */`.
 Identifiers with spaces or reserved words go in backticks: `` `my label` ``.
+
+A pattern is a condition too, in `WHERE` only: `(a)-[:KNOWS]->(b)` is true if
+such a path exists. It can use variables but not introduce them, and it is false
+if one of them is `null`. A spaced double minus before a parenthesis, `(a) - -(b)`,
+reads as the pattern `(a)--(b)`: write `(a) + (b)`.
 
 **Functions** (names are case-insensitive):
 
@@ -422,7 +432,7 @@ on its own, a `CALL` returns every column):
 |---|---|
 | Nesting of parentheses, lists, maps, calls, `CASE`, `NOT` and signs in an expression | 100 levels |
 | Chained operators, as in `1 + 1 + ...` (`AND`, `OR`, `XOR` and comparisons have no limit) | 1,000 |
-| Paths plus relationships in the patterns of one `MATCH` or `MERGE` (`CREATE` has no limit) | 300 |
+| Paths plus relationships in the patterns of one `MATCH` or `MERGE`, with the largest pattern in its `WHERE` (`CREATE` has no limit) | 300 |
 | Nesting of lists and maps in a value | 64 levels |
 
 ### Indexes: you create them
@@ -592,7 +602,7 @@ Current version: **v0.6**.
 |---|---|
 | Model | Directed property graph: nodes with multiple labels, typed relationships, properties (`null`, bool, int, float, string, bytes, list, map) |
 | Databases / schemas | Multiple databases with isolated schemas; `CREATE/DROP/USE DATABASE`, `CREATE/DROP/USE SCHEMA`, `SHOW DATABASES/SCHEMAS` |
-| Cypher | `MATCH`, `OPTIONAL MATCH`, `WHERE`, variable-length relationships (`-[:T*1..5]->`), named paths (`p = ...`), `shortestPath` / `allShortestPaths`, `CREATE`, `MERGE` (`ON CREATE` / `ON MATCH`), `SET` (`=`, `+=`, labels), `REMOVE`, `DELETE`, `DETACH DELETE`, `UNWIND`, `WITH`, `RETURN` (`DISTINCT`, `ORDER BY`, `SKIP`, `LIMIT`), `UNION` / `UNION ALL`, `CALL` built-in procedures, `count/sum/avg/min/max/collect`, `CASE`, `=~` regular expressions, parameters, scalar functions; errors carry line/column |
+| Cypher | `MATCH`, `OPTIONAL MATCH`, `WHERE` (also with patterns as conditions), variable-length relationships (`-[:T*1..5]->`), named paths (`p = ...`), `shortestPath` / `allShortestPaths`, `CREATE`, `MERGE` (`ON CREATE` / `ON MATCH`), `SET` (`=`, `+=`, labels), `REMOVE`, `DELETE`, `DETACH DELETE`, `UNWIND`, `WITH`, `RETURN` (`DISTINCT`, `ORDER BY`, `SKIP`, `LIMIT`), `UNION` / `UNION ALL`, `CALL` built-in procedures, `count/sum/avg/min/max/collect`, `CASE`, `=~` regular expressions, parameters, scalar functions; errors carry line/column |
 | Constraints | Unique and not-null constraints on a node label and property (`CREATE CONSTRAINT ... REQUIRE n.p IS UNIQUE` / `IS NOT NULL`, `DROP CONSTRAINT`, `SHOW CONSTRAINTS`), checked at the end of each statement |
 | Indexes and planning | Label and relationship-type indexes; property indexes for equality and ranges (`CREATE INDEX FOR (n:L) ON (n.p)` or `CREATE INDEX ON :L(p)`, `DROP INDEX`, `SHOW INDEXES`), used by inline properties, `WHERE n.p = x`, `IN`, `<`, `<=`, `>`, `>=` and `STARTS WITH`; `id(n) = x` and `id(r) = x` lookups; each path starts from its most selective node or relationship and `WHERE` is checked as soon as its variables are bound |
 | Paths | Bidirectional breadth-first `shortestPath`, weighted `shortestPath(..., {weight: 'p'})` (bidirectional Dijkstra), `allShortestPaths`; per-schema cache of path searches with change-based invalidation |

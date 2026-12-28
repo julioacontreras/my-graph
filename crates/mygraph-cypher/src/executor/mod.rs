@@ -542,9 +542,7 @@ impl Executor<'_> {
 
     /// MERGE cannot match or create a pattern with a null property value.
     fn check_merge_properties(&self, graph: &Graph, p: &PathPattern, row: &Row) -> Result<()> {
-        let props = std::iter::once(&p.start.properties)
-            .chain(p.steps.iter().flat_map(|(r, n)| [&r.properties, &n.properties]));
-        for e in props.flatten() {
+        for e in p.properties() {
             match self.env(graph).eval(e, row)? {
                 Val::Map(m) => {
                     if let Some((k, _)) = m.iter().find(|(_, v)| **v == Val::Null) {
@@ -1132,7 +1130,7 @@ fn extract_aggregates(e: &Expr, aggs: &mut Vec<AggSpec>) -> Result<Expr> {
             continue;
         }
         match x {
-            Expr::Literal(_) | Expr::Parameter(_) | Expr::Variable(_) | Expr::CountStar => {}
+            Expr::Literal(_) | Expr::Parameter(_) | Expr::Variable(_) | Expr::CountStar | Expr::Pattern(_) => {}
             Expr::Property(x, _) | Expr::Unary(_, x) | Expr::HasLabels(x, _) | Expr::IsNull { expr: x, .. } => {
                 pending.push(x)
             }
