@@ -561,6 +561,7 @@ cargo fmt --all -- --check && cargo clippy --workspace --all-targets
 cargo run -p mygraph --example embedded         # embedded example
 cargo run --release -p mygraph --example bench        # latency benchmark
 cargo run --release -p mygraph --example tree_volume  # 1M-node tree: load time and memory
+cargo run --release -p mygraph --example bench_mixed  # mixed read/write load, hubs, recovery (--data DIR)
 cargo run -p mygraph-cli -- shell --data ./data # embedded shell on disk
 cargo run -p mygraph-server -- start --port 6660 --data ./data
 python3 python/examples/crud.py                 # needs the server above
