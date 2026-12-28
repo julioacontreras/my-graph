@@ -13,11 +13,13 @@ mod procedures;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::AddAssign;
+use std::sync::Arc;
 
 use mygraph_core::{Graph, MyGraphError, NodeId, PropertyMap, Result, Value, WriteContext};
 
 use crate::ast::*;
-use eval::{arithmetic, group_key, order_cmp, type_err, Env, RegexCache, Row, Val};
+use eval::{arithmetic, group_key, order_cmp, push_key, type_err, Env, GroupKey, RegexCache, Row, Val};
+use matcher::Sink;
 
 /// Counters describing what a query changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -77,7 +79,7 @@ fn run(query: &Query, target: &mut Target<'_, '_>, params: &BTreeMap<String, Val
     crate::semantic::check_query(query)?;
     let params: BTreeMap<String, Val> = params.iter().map(|(k, v)| (k.clone(), Val::from_value(v))).collect();
     let regexes = RegexCache::default();
-    let mut exec = Executor { params: &params, stats: QueryStats::default(), regexes: &regexes };
+    let mut exec = Executor { params: &params, stats: QueryStats::default(), regexes: &regexes, names: &query.names };
     exec.run(query, target)
 }
 
@@ -108,11 +110,13 @@ struct Executor<'p> {
     params: &'p BTreeMap<String, Val>,
     stats: QueryStats,
     regexes: &'p RegexCache,
+    /// The names used in the script, by id.
+    names: &'p [Name],
 }
 
-fn bind(row: &mut Row, var: &Option<String>, val: Val) {
+fn bind(row: &mut Row, var: &Option<Name>, val: Val) {
     if let Some(v) = var {
-        row.insert(v.clone(), val);
+        row.insert(v, val);
     }
 }
 
@@ -150,7 +154,7 @@ impl Executor<'_> {
                 let mut seen = HashSet::new();
                 out.rows.retain(|row| {
                     let vals: Vec<Val> = row.iter().map(Val::from_value).collect();
-                    seen.insert(group_key(&vals.iter().collect::<Vec<_>>()))
+                    seen.insert(group_key(&vals))
                 });
             }
         }
@@ -161,8 +165,29 @@ impl Executor<'_> {
     fn run_single(&mut self, q: &SingleQuery, target: &mut Target<'_, '_>) -> Result<ExecResult> {
         let mut rows: Vec<Row> = vec![Row::new()];
         let mut out = ExecResult::default();
-        for (i, clause) in q.clauses.iter().enumerate() {
+        let mut clauses = q.clauses.iter().enumerate();
+        while let Some((i, clause)) = clauses.next() {
             rows = match clause {
+                Clause::Match { optional, patterns, filter } if aggregated(q.clauses.get(i + 1)).is_some() => {
+                    // group the matches as they are found, without storing them
+                    let g = target.graph();
+                    let (_, next) = clauses.next().expect("checked by aggregated");
+                    let p = aggregated(Some(next)).expect("checked above");
+                    let env = self.env(g);
+                    let mut groups = Groups::new(&env, Projected::new(self.names, p, None)?);
+                    self.match_into(g, rows, *optional, patterns, filter.as_ref(), &mut groups)?;
+                    let projected = self.finish_projection(g, groups.finish()?, p)?;
+                    match next {
+                        Clause::With { filter: Some(f), .. } => filter_rows(&self.env(g), projected, f)?,
+                        Clause::Return(_) => {
+                            let columns: Vec<Name> = p.items.iter().map(|i| i.name.clone()).collect();
+                            out.rows = materialize(g, &columns, &projected)?;
+                            out.columns = texts(&columns);
+                            Vec::new()
+                        }
+                        _ => projected,
+                    }
+                }
                 Clause::Match { optional, patterns, filter } => {
                     let max = self.rows_needed(target.graph(), q.clauses.get(i + 1));
                     self.do_match(target.graph(), rows, *optional, patterns, filter.as_ref(), max)?
@@ -176,9 +201,8 @@ impl Executor<'_> {
                     }
                     rows
                 }
-                Clause::Call { procedure, args, yields, filter } => {
-                    let columns = crate::semantic::call_columns(procedure, args.len(), yields.as_deref())?;
-                    let produced = self.do_call(target.graph(), rows, procedure, args, yields.as_deref(), &columns)?;
+                Clause::Call { procedure, args, yields, columns, filter } => {
+                    let produced = self.do_call(target.graph(), rows, procedure, args, yields.as_deref(), columns)?;
                     let produced = match filter {
                         Some(f) => filter_rows(&self.env(target.graph()), produced, f)?,
                         None => produced,
@@ -188,9 +212,11 @@ impl Executor<'_> {
                         let g = target.graph();
                         out.rows = produced
                             .iter()
-                            .map(|row| columns.iter().map(|c| row[c].materialize(g)).collect::<Result<Vec<_>>>())
+                            .map(|row| {
+                                columns.iter().map(|c| bound(row, c)?.materialize(g)).collect::<Result<Vec<_>>>()
+                            })
                             .collect::<Result<_>>()?;
-                        out.columns = columns;
+                        out.columns = texts(columns);
                         Vec::new()
                     } else {
                         produced
@@ -224,15 +250,15 @@ impl Executor<'_> {
                         match env.eval(expr, &row)? {
                             Val::Null => {}
                             Val::List(items) => {
-                                for item in items {
+                                for item in items.iter() {
                                     let mut r = row.clone();
-                                    r.insert(variable.clone(), item);
+                                    r.insert(variable, item.clone());
                                     out.push(r);
                                 }
                             }
                             other => {
                                 let mut r = row;
-                                r.insert(variable.clone(), other);
+                                r.insert(variable, other);
                                 out.push(r);
                             }
                         }
@@ -240,7 +266,7 @@ impl Executor<'_> {
                     out
                 }
                 Clause::With { projection, filter } => {
-                    let (_, projected) = self.project(target.graph(), rows, projection)?;
+                    let projected = self.project(target.graph(), rows, projection)?.1;
                     match filter {
                         Some(f) => filter_rows(&self.env(target.graph()), projected, f)?,
                         None => projected,
@@ -248,12 +274,8 @@ impl Executor<'_> {
                 }
                 Clause::Return(projection) => {
                     let (columns, projected) = self.project(target.graph(), rows, projection)?;
-                    let g = target.graph();
-                    out.rows = projected
-                        .iter()
-                        .map(|row| columns.iter().map(|c| row[c].materialize(g)).collect::<Result<Vec<_>>>())
-                        .collect::<Result<_>>()?;
-                    out.columns = columns;
+                    out.rows = materialize(target.graph(), &columns, &projected)?;
+                    out.columns = texts(&columns);
                     Vec::new()
                 }
             };
@@ -290,28 +312,40 @@ impl Executor<'_> {
         filter: Option<&Expr>,
         max: usize,
     ) -> Result<Vec<Row>> {
-        let Some(sample) = rows.first() else { return Ok(rows) };
+        let mut out = matcher::Rows { rows: Vec::new(), max };
+        self.match_into(graph, rows, optional, patterns, filter, &mut out)?;
+        Ok(out.rows)
+    }
+
+    /// Sends the matches of every input row to `out`.
+    fn match_into(
+        &self,
+        graph: &Graph,
+        rows: Vec<Row>,
+        optional: bool,
+        patterns: &[PathPattern],
+        filter: Option<&Expr>,
+        out: &mut dyn Sink,
+    ) -> Result<()> {
+        let Some(sample) = rows.first() else { return Ok(()) };
         let env = self.env(graph);
         let matcher = matcher::Matcher::new(&env, patterns, filter, sample);
-        let mut out = Vec::new();
-        for row in rows {
-            let matches = matcher.run(row.clone(), max - out.len())?;
-            if matches.is_empty() && optional {
-                let mut r = row;
-                for p in patterns {
-                    for v in p.variables() {
-                        r.entry(v.to_string()).or_insert(Val::Null);
-                    }
-                }
-                out.push(r);
-            } else {
-                out.extend(matches);
-            }
-            if out.len() >= max {
+        for mut row in rows {
+            if out.full() {
                 break;
             }
+            let mut counted = Counted { out: &mut *out, rows: 0 };
+            matcher.run(&row, &mut counted)?;
+            if counted.rows == 0 && optional {
+                for v in patterns.iter().flat_map(|p| p.variables()) {
+                    if !row.contains(v) {
+                        row.insert(v, Val::Null);
+                    }
+                }
+                out.push(&row)?;
+            }
         }
-        Ok(out)
+        Ok(())
     }
 
     // ---- CREATE ----
@@ -320,7 +354,8 @@ impl Executor<'_> {
         let Some(e) = expr else { return Ok(PropertyMap::new()) };
         match self.env(graph).eval(e, row)? {
             Val::Map(m) => {
-                m.into_iter().filter(|(_, v)| *v != Val::Null).map(|(k, v)| Ok((k, v.into_property()?))).collect()
+                let entries = Arc::unwrap_or_clone(m).into_iter();
+                entries.filter(|(_, v)| *v != Val::Null).map(|(k, v)| Ok((k, v.into_property()?))).collect()
             }
             other => Err(type_err(format!("properties must be a MAP, got {}", other.type_name()))),
         }
@@ -385,15 +420,15 @@ impl Executor<'_> {
         rows: Vec<Row>,
         procedure: &str,
         args: &[Expr],
-        yields: Option<&[(String, Option<String>)]>,
-        columns: &[String],
+        yields: Option<&[(String, Option<Name>)]>,
+        columns: &[Name],
     ) -> Result<Vec<Row>> {
-        let p = procedures::lookup(procedure).expect("checked by call_columns");
+        let p = procedures::lookup(procedure).expect("checked by the semantic pass");
         let picks: Vec<usize> = match yields {
             None => (0..p.outputs.len()).collect(),
             Some(items) => items
                 .iter()
-                .map(|(name, _)| p.outputs.iter().position(|o| o == name).expect("checked by call_columns"))
+                .map(|(name, _)| p.outputs.iter().position(|o| o == name).expect("checked by the semantic pass"))
                 .collect(),
         };
         let env = self.env(graph);
@@ -403,7 +438,7 @@ impl Executor<'_> {
             for record in p.run(&env, &vals)? {
                 let mut r = row.clone();
                 for (col, &i) in columns.iter().zip(&picks) {
-                    r.insert(col.clone(), record[i].clone());
+                    r.insert(col, record[i].clone());
                 }
                 out.push(r);
             }
@@ -436,7 +471,9 @@ impl Executor<'_> {
             // creating duplicates.
             let matches = {
                 let env = self.env(ctx.graph());
-                matcher::Matcher::new(&env, std::slice::from_ref(pattern), None, &row).run(row.clone(), usize::MAX)?
+                let mut found = matcher::Rows { rows: Vec::new(), max: usize::MAX };
+                matcher::Matcher::new(&env, std::slice::from_ref(pattern), None, &row).run(&row, &mut found)?;
+                found.rows
             };
             if matches.is_empty() {
                 let mut r = row;
@@ -485,8 +522,8 @@ impl Executor<'_> {
         Ok(())
     }
 
-    fn lookup(row: &Row, var: &str) -> Result<Val> {
-        row.get(var).cloned().ok_or_else(|| MyGraphError::Semantic(format!("variable `{var}` is not defined")))
+    fn lookup(row: &Row, var: &Name) -> Result<Val> {
+        bound(row, var).cloned()
     }
 
     fn do_set(&mut self, ctx: &mut WriteContext<'_>, row: &Row, items: &[SetItem]) -> Result<()> {
@@ -503,7 +540,7 @@ impl Executor<'_> {
                         continue;
                     }
                     let env = self.env(ctx.graph());
-                    let new_props: BTreeMap<String, Val> = match env.eval(value, row)? {
+                    let new_props: Arc<BTreeMap<String, Val>> = match env.eval(value, row)? {
                         Val::Map(m) => m,
                         v @ (Val::Node(_) | Val::Rel(_)) => match functions::call(&env, "properties", vec![v])? {
                             Val::Map(m) => m,
@@ -531,7 +568,7 @@ impl Executor<'_> {
                             self.set_property(ctx, &target, &k, Value::Null)?;
                         }
                     }
-                    for (k, v) in new_props {
+                    for (k, v) in Arc::unwrap_or_clone(new_props) {
                         self.set_property(ctx, &target, &k, v.into_property()?)?;
                     }
                 }
@@ -636,99 +673,81 @@ impl Executor<'_> {
 
     // ---- RETURN / WITH ----
 
-    fn project(&self, graph: &Graph, rows: Vec<Row>, p: &Projection) -> Result<(Vec<String>, Vec<Row>)> {
+    fn project(&self, graph: &Graph, rows: Vec<Row>, p: &Projection) -> Result<(Vec<Name>, Vec<Row>)> {
         let env = self.env(graph);
-        let mut items: Vec<(String, Expr)> = Vec::new();
-        if p.star {
-            let mut names: Vec<String> =
-                rows.first().map(|r| r.keys().filter(|k| !k.starts_with(' ')).cloned().collect()).unwrap_or_default();
-            names.sort();
-            items.extend(names.into_iter().map(|n| (n.clone(), Expr::Variable(n))));
-        }
-        items.extend(p.items.iter().map(|i| (i.name.clone(), i.expr.clone())));
-        let columns: Vec<String> = items.iter().map(|(n, _)| n.clone()).collect();
-
-        let mut aggs: Vec<AggSpec> = Vec::new();
-        let rewritten: Vec<(String, Expr, bool)> = items
-            .iter()
-            .map(|(n, e)| {
-                let before = aggs.len();
-                let e2 = extract_aggregates(e, &mut aggs)?;
-                Ok((n.clone(), e2, aggs.len() > before))
-            })
-            .collect::<Result<_>>()?;
-
-        // (projected row, scope row for ORDER BY)
-        let mut produced: Vec<(Row, Row)> = Vec::new();
-        if aggs.is_empty() {
+        let projected = Projected::new(self.names, p, rows.first())?;
+        let columns = projected.columns();
+        let produced = if projected.aggs.is_empty() {
+            let mut produced = Vec::with_capacity(rows.len());
             for row in rows {
                 let mut pr = Row::new();
-                for (n, e, _) in &rewritten {
-                    pr.insert(n.clone(), env.eval(e, &row)?);
+                for (n, e, _) in &projected.items {
+                    pr.insert(n, env.eval(e, &row)?);
                 }
-                produced.push((pr, row));
+                // only ORDER BY still needs the variables in scope
+                produced.push((pr, if p.order_by.is_empty() { Row::new() } else { row }));
             }
+            produced
         } else {
-            let mut groups: Vec<(Vec<Val>, Vec<Accumulator>, Row)> = Vec::new();
-            let mut index: HashMap<String, usize> = HashMap::new();
-            for row in rows {
-                let key: Vec<Val> =
-                    rewritten.iter().filter(|x| !x.2).map(|(_, e, _)| env.eval(e, &row)).collect::<Result<_>>()?;
-                let k = group_key(&key.iter().collect::<Vec<_>>());
-                let gi = match index.get(&k) {
-                    Some(&gi) => gi,
-                    None => {
-                        groups.push((key, aggs.iter().map(Accumulator::new).collect(), row.clone()));
-                        index.insert(k, groups.len() - 1);
-                        groups.len() - 1
-                    }
-                };
-                for (acc, spec) in groups[gi].1.iter_mut().zip(&aggs) {
-                    let v = spec.arg.as_ref().map(|a| env.eval(a, &row)).transpose()?;
-                    acc.update(v)?;
-                }
+            let mut groups = Groups::new(&env, projected);
+            for row in &rows {
+                groups.push(row)?;
             }
-            if groups.is_empty() && rewritten.iter().all(|x| x.2) {
-                groups.push((Vec::new(), aggs.iter().map(Accumulator::new).collect(), Row::new()));
-            }
-            for (key, accs, mut scope) in groups {
-                for (i, acc) in accs.into_iter().enumerate() {
-                    scope.insert(agg_var(i), acc.finish());
-                }
-                let mut pr = Row::new();
-                let mut keys = key.into_iter();
-                for (n, e, has_agg) in &rewritten {
-                    let v = if *has_agg { env.eval(e, &scope)? } else { keys.next().expect("one key per item") };
-                    pr.insert(n.clone(), v);
-                }
-                produced.push((pr, scope));
-            }
-        }
+            groups.finish()?
+        };
+        let rows = self.finish_projection_of(graph, &columns, produced, p)?;
+        Ok((columns, rows))
+    }
 
+    fn finish_projection(&self, graph: &Graph, produced: Vec<(Row, Row)>, p: &Projection) -> Result<Vec<Row>> {
+        let columns: Vec<Name> = p.items.iter().map(|i| i.name.clone()).collect();
+        self.finish_projection_of(graph, &columns, produced, p)
+    }
+
+    /// Applies DISTINCT, ORDER BY, SKIP and LIMIT to the projected rows, each
+    /// with the row it comes from (the scope of ORDER BY).
+    fn finish_projection_of(
+        &self,
+        graph: &Graph,
+        columns: &[Name],
+        mut produced: Vec<(Row, Row)>,
+        p: &Projection,
+    ) -> Result<Vec<Row>> {
+        let env = self.env(graph);
         for v in produced.iter().flat_map(|(pr, _)| pr.values()) {
             v.check_nesting()?;
         }
 
         if p.distinct {
+            // every projected row binds the same columns in the same order
             let mut seen = HashSet::new();
-            produced.retain(|(pr, _)| seen.insert(group_key(&columns.iter().map(|c| &pr[c]).collect::<Vec<_>>())));
+            produced.retain(|(pr, _)| seen.insert(group_key(pr.values())));
         }
 
         if !p.order_by.is_empty() {
-            let mut keyed: Vec<(Vec<Val>, (Row, Row))> = Vec::with_capacity(produced.len());
-            for (pr, scope) in produced {
-                let mut s = scope.clone();
-                s.extend(pr.iter().map(|(k, v)| (k.clone(), v.clone())));
+            // ORDER BY an expression that is also a projected item (e.g. an aggregate)
+            let same: Vec<Option<&Name>> = p
+                .order_by
+                .iter()
+                .map(|o| {
+                    let star = columns.len() - p.items.len();
+                    let item = p.items.iter().position(|i| i.expr == o.expr).map(|i| &columns[star + i]);
+                    item.or_else(|| columns[..star].iter().find(|c| o.expr == Expr::Variable((*c).clone())))
+                })
+                .collect();
+            let mut keyed: Vec<(Vec<Val>, Row)> = Vec::with_capacity(produced.len());
+            for (pr, mut scope) in produced {
+                if same.iter().any(Option::is_none) {
+                    scope.extend(&pr);
+                }
                 let mut keys = Vec::with_capacity(p.order_by.len());
-                for o in &p.order_by {
-                    // ORDER BY an expression that is also a projected item (e.g. an aggregate)
-                    let projected = items.iter().position(|(_, e)| *e == o.expr).map(|i| pr[&columns[i]].clone());
-                    keys.push(match projected {
-                        Some(v) => v,
-                        None => env.eval(&o.expr, &s)?,
+                for (o, same) in p.order_by.iter().zip(&same) {
+                    keys.push(match same {
+                        Some(c) => bound(&pr, c)?.clone(),
+                        None => env.eval(&o.expr, &scope)?,
                     });
                 }
-                keyed.push((keys, (pr, scope)));
+                keyed.push((keys, pr));
             }
             keyed.sort_by(|a, b| {
                 for (i, o) in p.order_by.iter().enumerate() {
@@ -740,7 +759,7 @@ impl Executor<'_> {
                 }
                 std::cmp::Ordering::Equal
             });
-            produced = keyed.into_iter().map(|(_, x)| x).collect();
+            produced = keyed.into_iter().map(|(_, pr)| (pr, Row::new())).collect();
         }
 
         let count = |e: &Option<Expr>, what: &str| -> Result<Option<usize>> {
@@ -754,7 +773,45 @@ impl Executor<'_> {
         };
         let skip = count(&p.skip, "SKIP")?.unwrap_or(0);
         let limit = count(&p.limit, "LIMIT")?.unwrap_or(usize::MAX);
-        Ok((columns, produced.into_iter().skip(skip).take(limit).map(|(pr, _)| pr).collect()))
+        Ok(produced.into_iter().skip(skip).take(limit).map(|(pr, _)| pr).collect())
+    }
+}
+
+fn texts(names: &[Name]) -> Vec<String> {
+    names.iter().map(|n| n.to_string()).collect()
+}
+
+/// The value of `name` in `row`.
+fn bound<'r>(row: &'r Row, name: &Name) -> Result<&'r Val> {
+    row.get(name).ok_or_else(|| MyGraphError::Semantic(format!("variable `{name}` is not defined")))
+}
+
+/// The result values of the projected `rows`.
+fn materialize(g: &Graph, columns: &[Name], rows: &[Row]) -> Result<Vec<Vec<Value>>> {
+    rows.iter().map(|row| columns.iter().map(|c| bound(row, c)?.materialize(g)).collect()).collect()
+}
+
+/// The projection of `clause`, if it aggregates and its columns do not depend
+/// on the rows (as those of `*` do).
+fn aggregated(clause: Option<&Clause>) -> Option<&Projection> {
+    let (Clause::Return(p) | Clause::With { projection: p, .. }) = clause? else { return None };
+    (!p.star && p.items.iter().any(|i| i.expr.contains_aggregate())).then_some(p)
+}
+
+/// Counts the rows sent to another sink.
+struct Counted<'s> {
+    out: &'s mut dyn Sink,
+    rows: usize,
+}
+
+impl Sink for Counted<'_> {
+    fn push(&mut self, row: &Row) -> Result<()> {
+        self.rows += 1;
+        self.out.push(row)
+    }
+
+    fn full(&self) -> bool {
+        self.out.full()
     }
 }
 
@@ -776,10 +833,125 @@ struct AggSpec {
     distinct: bool,
 }
 
-/// Synthetic row variable holding the result of aggregate `i`. The leading
-/// space makes it impossible to collide with user variables.
-fn agg_var(i: usize) -> String {
-    format!(" agg{i}")
+/// The items of a projection, with their aggregates taken out.
+struct Projected {
+    /// Column, expression, and whether it uses an aggregate.
+    items: Vec<(Name, Expr, bool)>,
+    aggs: Vec<AggSpec>,
+}
+
+impl Projected {
+    /// `first` is the first input row, which gives the columns of `*`.
+    fn new(names: &[Name], p: &Projection, first: Option<&Row>) -> Result<Self> {
+        let mut star: Vec<&Name> = Vec::new();
+        if p.star {
+            let ids = first.into_iter().flat_map(Row::ids).filter(|id| !Name::is_hidden_id(*id));
+            star.extend(ids.map(|id| &names[id as usize]));
+            star.sort_unstable_by(|a, b| a[..].cmp(&b[..]));
+        }
+        let mut aggs = Vec::new();
+        let mut items: Vec<(Name, Expr, bool)> =
+            star.into_iter().map(|n| (n.clone(), Expr::Variable(n.clone()), false)).collect();
+        for i in &p.items {
+            let before = aggs.len();
+            let e = extract_aggregates(&i.expr, &mut aggs)?;
+            items.push((i.name.clone(), e, aggs.len() > before));
+        }
+        Ok(Projected { items, aggs })
+    }
+
+    fn columns(&self) -> Vec<Name> {
+        self.items.iter().map(|(n, _, _)| n.clone()).collect()
+    }
+}
+
+struct Group {
+    /// The values of the items without aggregates.
+    key: Vec<Val>,
+    accs: Vec<Accumulator>,
+    /// The first row of the group.
+    scope: Row,
+}
+
+/// Groups rows and aggregates each group, one row at a time.
+struct Groups<'e, 'g> {
+    env: &'e Env<'g>,
+    projected: Projected,
+    /// In order of their first row.
+    groups: Vec<Group>,
+    index: HashMap<GroupKey, usize>,
+    /// Reused for every row.
+    key: Vec<Val>,
+    key_bytes: GroupKey,
+}
+
+impl<'e, 'g> Groups<'e, 'g> {
+    fn new(env: &'e Env<'g>, projected: Projected) -> Self {
+        Groups {
+            env,
+            projected,
+            groups: Vec::new(),
+            index: HashMap::new(),
+            key: Vec::new(),
+            key_bytes: GroupKey::new(),
+        }
+    }
+
+    /// The projected row of each group, with its scope for ORDER BY.
+    fn finish(mut self) -> Result<Vec<(Row, Row)>> {
+        let new_accs = |aggs: &[AggSpec]| aggs.iter().map(Accumulator::new).collect();
+        if self.groups.is_empty() && self.projected.items.iter().all(|x| x.2) {
+            self.groups.push(Group { key: Vec::new(), accs: new_accs(&self.projected.aggs), scope: Row::new() });
+        }
+        let mut produced = Vec::with_capacity(self.groups.len());
+        for Group { key, accs, mut scope } in self.groups {
+            for (i, acc) in accs.into_iter().enumerate() {
+                scope.insert(&agg_var(i), acc.finish());
+            }
+            let mut pr = Row::new();
+            let mut keys = key.into_iter();
+            for (n, e, has_agg) in &self.projected.items {
+                let v = if *has_agg { self.env.eval(e, &scope)? } else { keys.next().expect("one key per item") };
+                pr.insert(n, v);
+            }
+            produced.push((pr, scope));
+        }
+        Ok(produced)
+    }
+}
+
+impl Sink for Groups<'_, '_> {
+    fn push(&mut self, row: &Row) -> Result<()> {
+        self.key.clear();
+        self.key_bytes.clear();
+        for (_, e, _) in self.projected.items.iter().filter(|x| !x.2) {
+            let v = self.env.eval(e, row)?;
+            push_key(&v, &mut self.key_bytes);
+            self.key.push(v);
+        }
+        let gi = match self.index.get(&self.key_bytes) {
+            Some(&gi) => gi,
+            None => {
+                self.groups.push(Group {
+                    key: std::mem::take(&mut self.key),
+                    accs: self.projected.aggs.iter().map(Accumulator::new).collect(),
+                    scope: row.visible(),
+                });
+                self.index.insert(self.key_bytes.clone(), self.groups.len() - 1);
+                self.groups.len() - 1
+            }
+        };
+        for (acc, spec) in self.groups[gi].accs.iter_mut().zip(&self.projected.aggs) {
+            let v = spec.arg.as_ref().map(|a| self.env.eval(a, row)).transpose()?;
+            acc.update(v)?;
+        }
+        Ok(())
+    }
+}
+
+/// Row variable holding the result of aggregate `i`.
+fn agg_var(i: usize) -> Name {
+    Name::hidden(i)
 }
 
 /// Replaces aggregate calls with references to synthetic variables.
@@ -837,7 +1009,7 @@ fn as_aggregate(e: &Expr) -> Result<Option<AggSpec>> {
 struct Accumulator {
     func: AggFn,
     distinct: bool,
-    seen: HashSet<String>,
+    seen: HashSet<GroupKey>,
     count: i64,
     sum: Val,
     float_sum: f64,
@@ -868,7 +1040,7 @@ impl Accumulator {
         if v == Val::Null {
             return Ok(());
         }
-        if self.distinct && !self.seen.insert(group_key(&[&v])) {
+        if self.distinct && !self.seen.insert(group_key([&v])) {
             return Ok(());
         }
         match self.func {
@@ -923,7 +1095,7 @@ impl Accumulator {
                 }
             }
             AggFn::Min | AggFn::Max => self.best.unwrap_or(Val::Null),
-            AggFn::Collect => Val::List(self.items),
+            AggFn::Collect => Val::list(self.items),
         }
     }
 }

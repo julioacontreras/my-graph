@@ -1,8 +1,79 @@
 //! Abstract syntax tree for the supported Cypher subset and MyGraph
 //! administrative extensions.
 
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::ops::Deref;
+use std::sync::Arc;
+
 pub use mygraph_core::ConstraintKind;
 use mygraph_core::Value;
+
+/// A variable or column name. The parser numbers the distinct names of a
+/// script, so the executor finds variables by comparing integers.
+#[derive(Debug, Clone)]
+pub struct Name {
+    id: u32,
+    text: Arc<str>,
+}
+
+impl Name {
+    /// Ids from here on belong to variables the executor adds. No name in a
+    /// script gets one, and `RETURN *` does not list them.
+    const RESERVED: u32 = 1 << 31;
+
+    pub(crate) fn new(id: u32, text: &str) -> Name {
+        assert!(id < Self::RESERVED, "too many names in one script");
+        Name { id, text: text.into() }
+    }
+
+    /// The `n`th variable added by the executor.
+    pub(crate) fn hidden(n: usize) -> Name {
+        Name { id: Self::RESERVED + n as u32, text: "".into() }
+    }
+
+    pub(crate) fn id(&self) -> u32 {
+        self.id
+    }
+
+    pub(crate) fn is_hidden_id(id: u32) -> bool {
+        id >= Self::RESERVED
+    }
+}
+
+impl PartialEq for Name {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for Name {}
+
+impl Hash for Name {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+    }
+}
+
+impl Deref for Name {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl AsRef<str> for Name {
+    fn as_ref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl fmt::Display for Name {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
@@ -76,6 +147,8 @@ pub struct Query {
     /// `UNION ALL` keeps duplicate rows; plain `UNION` removes them.
     /// Meaningless when there is only one part.
     pub union_all: bool,
+    /// Every name in the script this query comes from, by id.
+    pub names: Arc<[Name]>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -126,7 +199,7 @@ pub enum Clause {
     },
     Unwind {
         expr: Expr,
-        variable: String,
+        variable: Name,
     },
     /// `CALL procedure(args) [YIELD …] [WHERE …]`
     Call {
@@ -134,7 +207,10 @@ pub enum Clause {
         args: Vec<Expr>,
         /// `(output column, alias)`; `None` for no `YIELD` or `YIELD *`,
         /// which yields every output column under its own name.
-        yields: Option<Vec<(String, Option<String>)>>,
+        yields: Option<Vec<(String, Option<Name>)>>,
+        /// The variables it binds, one per yielded column. Empty when the
+        /// procedure does not exist, which the semantic checks report.
+        columns: Vec<Name>,
         filter: Option<Expr>,
     },
     With {
@@ -147,7 +223,7 @@ pub enum Clause {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PathPattern {
     /// `p = (a)-->(b)`: binds the matched path to `p`.
-    pub name: Option<String>,
+    pub name: Option<Name>,
     pub shortest: Option<Shortest>,
     /// `shortestPath(..., {weight: 'cost'})`: the relationship property whose
     /// sum the path minimises, instead of the number of relationships.
@@ -166,13 +242,13 @@ pub enum Shortest {
 
 impl PathPattern {
     /// Variables introduced by the pattern, in order of appearance.
-    pub fn variables(&self) -> Vec<&str> {
+    pub fn variables(&self) -> Vec<&Name> {
         let all = std::iter::once(&self.name)
             .chain(std::iter::once(&self.start.variable))
             .chain(self.steps.iter().flat_map(|(r, n)| [&r.variable, &n.variable]));
-        let mut vars: Vec<&str> = Vec::new();
+        let mut vars: Vec<&Name> = Vec::new();
         for v in all.flatten() {
-            if !vars.contains(&v.as_str()) {
+            if !vars.contains(&v) {
                 vars.push(v);
             }
         }
@@ -182,7 +258,7 @@ impl PathPattern {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodePattern {
-    pub variable: Option<String>,
+    pub variable: Option<Name>,
     pub labels: Vec<String>,
     pub properties: Option<Expr>,
 }
@@ -196,7 +272,7 @@ pub enum Direction {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RelPattern {
-    pub variable: Option<String>,
+    pub variable: Option<Name>,
     pub types: Vec<String>,
     pub properties: Option<Expr>,
     pub direction: Direction,
@@ -215,30 +291,30 @@ pub struct VarLength {
 #[derive(Debug, Clone, PartialEq)]
 pub enum SetItem {
     Property {
-        variable: String,
+        variable: Name,
         key: String,
         value: Expr,
     },
     /// `SET n = {map}`
     Replace {
-        variable: String,
+        variable: Name,
         value: Expr,
     },
     /// `SET n += {map}`
     Merge {
-        variable: String,
+        variable: Name,
         value: Expr,
     },
     Labels {
-        variable: String,
+        variable: Name,
         labels: Vec<String>,
     },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RemoveItem {
-    Property { variable: String, key: String },
-    Labels { variable: String, labels: Vec<String> },
+    Property { variable: Name, key: String },
+    Labels { variable: Name, labels: Vec<String> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -256,7 +332,7 @@ pub struct Projection {
 pub struct ProjectionItem {
     pub expr: Expr,
     /// Column name: the alias, or the expression's source text.
-    pub name: String,
+    pub name: Name,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -269,7 +345,7 @@ pub struct SortItem {
 pub enum Expr {
     Literal(Value),
     Parameter(String),
-    Variable(String),
+    Variable(Name),
     Property(Box<Expr>, String),
     Index(Box<Expr>, Box<Expr>),
     List(Vec<Expr>),

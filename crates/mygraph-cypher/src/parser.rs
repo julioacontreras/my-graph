@@ -1,5 +1,7 @@
 //! Recursive-descent parser for the supported Cypher subset.
 
+use std::collections::HashMap;
+
 use mygraph_core::{MyGraphError, Result, Value};
 
 use crate::ast::*;
@@ -17,11 +19,19 @@ pub const MAX_HEIGHT: usize = 1000;
 
 /// Parses a script of `;`-separated statements.
 pub fn parse(src: &str) -> Result<Vec<Statement>> {
-    let mut p = Parser { src, toks: tokenize(src)?, pos: 0, nesting: 0, height: 0 };
+    let mut p = Parser { src, toks: tokenize(src)?, pos: 0, nesting: 0, height: 0, names: HashMap::new() };
     let mut stmts = Vec::new();
     loop {
         while p.eat(&Tok::Semi) {}
         if p.at_eof() {
+            let mut names: Vec<Name> = p.names.into_values().collect();
+            names.sort_unstable_by_key(Name::id);
+            let names: std::sync::Arc<[Name]> = names.into();
+            for s in &mut stmts {
+                if let Statement::Query(q) = s {
+                    q.names = names.clone();
+                }
+            }
             return Ok(stmts);
         }
         stmts.push(p.statement()?);
@@ -39,6 +49,8 @@ struct Parser<'a> {
     nesting: usize,
     /// Height of the expression parsed last, at most [`MAX_HEIGHT`].
     height: usize,
+    /// The names seen so far.
+    names: HashMap<String, Name>,
 }
 
 fn describe(t: &Tok) -> String {
@@ -126,6 +138,17 @@ impl Parser<'_> {
         } else {
             Err(self.error(format!("expected `{kw}`")))
         }
+    }
+
+    /// The [`Name`] for `text`, the same one every time.
+    fn name(&mut self, text: String) -> Name {
+        let id = self.names.len() as u32;
+        self.names.entry(text).or_insert_with_key(|t| Name::new(id, t)).clone()
+    }
+
+    fn variable(&mut self, what: &str) -> Result<Name> {
+        let text = self.ident(what)?;
+        Ok(self.name(text))
     }
 
     fn ident(&mut self, what: &str) -> Result<String> {
@@ -393,7 +416,7 @@ impl Parser<'_> {
             }
             parts.push(part);
         }
-        Ok(Query { parts, union_all: union_all.unwrap_or(false) })
+        Ok(Query { parts, union_all: union_all.unwrap_or(false), names: Vec::new().into() })
     }
 
     fn single_query(&mut self) -> Result<SingleQuery> {
@@ -469,7 +492,7 @@ impl Parser<'_> {
         if self.eat_kw("UNWIND") {
             let expr = self.expr()?;
             self.expect_kw("AS")?;
-            let variable = self.ident("a variable")?;
+            let variable = self.variable("a variable")?;
             return Ok(Clause::Unwind { expr, variable });
         }
         if self.eat_kw("WITH") {
@@ -512,7 +535,7 @@ impl Parser<'_> {
                 let mut items = Vec::new();
                 loop {
                     let name = self.ident("an output column")?;
-                    let alias = if self.eat_kw("AS") { Some(self.ident("a variable")?) } else { None };
+                    let alias = if self.eat_kw("AS") { Some(self.variable("a variable")?) } else { None };
                     items.push((name, alias));
                     if !self.eat(&Tok::Comma) {
                         break;
@@ -524,7 +547,16 @@ impl Parser<'_> {
                 filter = Some(self.expr()?);
             }
         }
-        Ok(Clause::Call { procedure, args, yields, filter })
+        let columns: Vec<String> = match &yields {
+            None => crate::executor::procedure(&procedure)
+                .map(|p| p.outputs.iter().map(|o| o.to_string()).collect())
+                .unwrap_or_default(),
+            Some(items) => {
+                items.iter().map(|(name, alias)| alias.as_ref().map_or(name.clone(), |a| a.to_string())).collect()
+            }
+        };
+        let columns = columns.into_iter().map(|c| self.name(c)).collect();
+        Ok(Clause::Call { procedure, args, yields, columns, filter })
     }
 
     fn set_items(&mut self) -> Result<Vec<SetItem>> {
@@ -536,7 +568,7 @@ impl Parser<'_> {
     }
 
     fn set_item(&mut self) -> Result<SetItem> {
-        let variable = self.ident("a variable")?;
+        let variable = self.variable("a variable")?;
         if self.eat(&Tok::Dot) {
             let key = self.ident("a property name")?;
             self.expect(&Tok::Eq, "`=`")?;
@@ -555,7 +587,7 @@ impl Parser<'_> {
     }
 
     fn remove_item(&mut self) -> Result<RemoveItem> {
-        let variable = self.ident("a variable")?;
+        let variable = self.variable("a variable")?;
         if self.eat(&Tok::Dot) {
             return Ok(RemoveItem::Property { variable, key: self.ident("a property name")? });
         }
@@ -616,7 +648,7 @@ impl Parser<'_> {
         let expr = self.expr()?;
         let end = self.prev_end();
         if self.eat_kw("AS") {
-            return Ok(ProjectionItem { expr, name: self.ident("an alias")? });
+            return Ok(ProjectionItem { expr, name: self.variable("an alias")? });
         }
         if let Expr::Variable(v) = &expr {
             return Ok(ProjectionItem { name: v.clone(), expr });
@@ -629,7 +661,8 @@ impl Parser<'_> {
                 column: t.column,
             });
         }
-        Ok(ProjectionItem { expr, name: self.src[start..end].trim().to_string() })
+        let name = self.name(self.src[start..end].trim().to_string());
+        Ok(ProjectionItem { expr, name })
     }
 
     // ---- patterns ----
@@ -645,7 +678,7 @@ impl Parser<'_> {
     fn path(&mut self) -> Result<PathPattern> {
         let mut name = None;
         if matches!(self.peek(), Tok::Ident(_) | Tok::QuotedIdent(_)) && matches!(self.peek_at(1), Tok::Eq) {
-            name = Some(self.ident("a path name")?);
+            name = Some(self.variable("a path name")?);
             self.advance();
         }
         let shortest = if self.is_kw("shortestPath") && matches!(self.peek_at(1), Tok::LParen) {
@@ -748,7 +781,7 @@ impl Parser<'_> {
     fn node_pattern(&mut self) -> Result<NodePattern> {
         self.expect(&Tok::LParen, "`(` to start a node pattern")?;
         let variable = match self.peek() {
-            Tok::Ident(_) | Tok::QuotedIdent(_) => Some(self.ident("a variable")?),
+            Tok::Ident(_) | Tok::QuotedIdent(_) => Some(self.variable("a variable")?),
             _ => None,
         };
         let labels = self.labels()?;
@@ -763,7 +796,7 @@ impl Parser<'_> {
         let (mut variable, mut types, mut properties, mut length) = (None, Vec::new(), None, None);
         if self.eat(&Tok::LBracket) {
             if matches!(self.peek(), Tok::Ident(_) | Tok::QuotedIdent(_)) {
-                variable = Some(self.ident("a variable")?);
+                variable = Some(self.variable("a variable")?);
             }
             if self.eat(&Tok::Colon) {
                 types.push(self.ident("a relationship type")?);
@@ -1111,7 +1144,7 @@ impl Parser<'_> {
             Tok::LBrace => self.map_literal(),
             Tok::QuotedIdent(s) => {
                 self.advance();
-                Ok(Expr::Variable(s))
+                Ok(Expr::Variable(self.name(s)))
             }
             Tok::Ident(s) => {
                 let followed_by_paren = matches!(self.peek_at(1), Tok::LParen);
@@ -1133,7 +1166,7 @@ impl Parser<'_> {
                         return self.case_expr();
                     }
                     self.advance();
-                    return Ok(Expr::Variable(s));
+                    return Ok(Expr::Variable(self.name(s)));
                 }
                 self.advance();
                 self.advance(); // (
@@ -1194,7 +1227,7 @@ mod tests {
         assert_eq!(stmts.len(), 2);
         let Statement::Query(q) = &stmts[1] else { panic!() };
         let Clause::Return(p) = &q.parts[0].clauses[1] else { panic!() };
-        assert_eq!(p.items[0].name, "u.name");
+        assert_eq!(&*p.items[0].name, "u.name");
         let Clause::Match { patterns, .. } = &q.parts[0].clauses[0] else { panic!() };
         assert_eq!(patterns[0].steps[0].0.direction, Direction::Outgoing);
     }
@@ -1204,7 +1237,7 @@ mod tests {
         let Statement::Query(q) = one("RETURN 1 + 2 * 3 = 7 AND NOT false AS x") else { panic!() };
         let Clause::Return(p) = &q.parts[0].clauses[0] else { panic!() };
         assert!(matches!(&p.items[0].expr, Expr::Binary(BinaryOp::And, _, _)));
-        assert_eq!(p.items[0].name, "x");
+        assert_eq!(&*p.items[0].name, "x");
     }
 
     fn error(src: &str) -> String {
@@ -1254,7 +1287,7 @@ mod tests {
                     leaves(a, op, out);
                     leaves(b, op, out);
                 }
-                Expr::Variable(v) => out.push(v.clone()),
+                Expr::Variable(v) => out.push(v.to_string()),
                 other => panic!("{other:?}"),
             }
         }

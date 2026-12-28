@@ -18,8 +18,8 @@
 //! whole MATCH, node and relationship checks on every step), so the plan only
 //! changes how fast results are found, not which results are found.
 
-use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use mygraph_core::{Adjacent, Graph, LabelId, NodeId, PathKey, Properties, RelId, Result, Value, ValueRange};
 
@@ -27,9 +27,33 @@ use crate::ast::*;
 use crate::executor::eval::{equals, type_err, Env, Row, Val};
 use crate::executor::paths::{self, Path};
 
-/// Prefix of the variables the planner introduces. The leading space keeps
-/// them out of `RETURN *` and makes collisions with user variables impossible.
-const HIDDEN_PREFIX: &str = " ~";
+/// Where the matcher sends the rows it finds. The row is the matcher's working
+/// copy: it may hold hidden variables, and it changes after the call.
+pub(crate) trait Sink {
+    fn push(&mut self, row: &Row) -> Result<()>;
+
+    /// Whether the sink needs no more rows, so the search can stop.
+    fn full(&self) -> bool {
+        false
+    }
+}
+
+/// Collects rows: all of them, or the first `max`.
+pub(crate) struct Rows {
+    pub rows: Vec<Row>,
+    pub max: usize,
+}
+
+impl Sink for Rows {
+    fn push(&mut self, row: &Row) -> Result<()> {
+        self.rows.push(row.visible());
+        Ok(())
+    }
+
+    fn full(&self) -> bool {
+        self.rows.len() >= self.max
+    }
+}
 
 /// One path of the plan: a written path, possibly reversed or split.
 struct Planned {
@@ -47,9 +71,9 @@ struct Planned {
 /// Gives every unnamed node and relationship of `p` a hidden variable, so a
 /// named or shortest path can be assembled from the row.
 fn name_elements(p: &mut PathPattern, counter: &mut usize) {
-    let mut name = |v: &mut Option<String>| {
+    let mut name = |v: &mut Option<Name>| {
         if v.is_none() {
-            *v = Some(format!("{HIDDEN_PREFIX}{counter}"));
+            *v = Some(Name::hidden(*counter));
             *counter += 1;
         }
     };
@@ -62,7 +86,7 @@ fn name_elements(p: &mut PathPattern, counter: &mut usize) {
 
 struct Conjunct {
     expr: Expr,
-    vars: Vec<String>,
+    vars: Vec<Name>,
 }
 
 /// How a conjunct can narrow the start candidates of a variable.
@@ -85,28 +109,32 @@ enum Lookup {
 const MAX_PLANNED_RANGE: usize = 1_000;
 
 struct Hint {
-    var: String,
+    var: Name,
     lookup: Lookup,
     /// Variables the lookup expression needs.
-    deps: Vec<String>,
+    deps: Vec<Name>,
+    /// The conjunct it comes from (an index into [`Plan::conj`]) when every
+    /// node found by the lookup satisfies it, so it need not be checked again.
+    implies: Option<usize>,
 }
 
 pub(crate) struct Matcher<'e, 'g> {
     env: &'e Env<'g>,
+    plan: Arc<Plan>,
+}
+
+/// How to run one MATCH clause. Independent of the thread that runs it.
+struct Plan {
     pats: Vec<Planned>,
-    /// Whether rows carry hidden planner variables that must be removed.
-    hidden: bool,
     /// Conjuncts needing no pattern variable: checked once per input row.
     pre: Vec<Conjunct>,
     /// Conjuncts checked when their last variable becomes bound.
     conj: Vec<Conjunct>,
     hints: Vec<Hint>,
-    /// The search stops once it has this many matches (see [`Matcher::run`]).
-    max: Cell<usize>,
 }
 
-fn expr_vars(e: &Expr) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+fn expr_vars(e: &Expr) -> Vec<Name> {
+    let mut out: Vec<Name> = Vec::new();
     e.walk(&mut |x| {
         if let Expr::Variable(v) = x {
             if !out.contains(v) {
@@ -128,7 +156,7 @@ fn split_and(e: &Expr, out: &mut Vec<Expr>) {
 }
 
 /// `n.key` → (n, key)
-fn as_property(e: &Expr) -> Option<(&str, &str)> {
+fn as_property(e: &Expr) -> Option<(&Name, &str)> {
     match e {
         Expr::Property(b, k) => match b.as_ref() {
             Expr::Variable(v) => Some((v, k)),
@@ -139,7 +167,7 @@ fn as_property(e: &Expr) -> Option<(&str, &str)> {
 }
 
 /// `id(n)` → n
-fn as_id_call(e: &Expr) -> Option<&str> {
+fn as_id_call(e: &Expr) -> Option<&Name> {
     match e {
         Expr::FunctionCall { name, args, distinct: false } if name.eq_ignore_ascii_case("id") && args.len() == 1 => {
             match &args[0] {
@@ -153,9 +181,9 @@ fn as_id_call(e: &Expr) -> Option<&str> {
 
 fn hint_from(e: &Expr) -> Option<Hint> {
     let Expr::Binary(op, l, r) = e else { return None };
-    let make = |var: &str, lookup: Lookup, other: &Expr| {
+    let make = |var: &Name, lookup: Lookup, other: &Expr| {
         let deps = expr_vars(other);
-        (!deps.iter().any(|d| d == var)).then(|| Hint { var: var.to_string(), lookup, deps })
+        (!deps.iter().any(|d| d == var)).then(|| Hint { var: var.clone(), lookup, deps, implies: None })
     };
     match op {
         BinaryOp::Eq => {
@@ -265,7 +293,7 @@ fn suffix(p: &PathPattern, from: usize) -> PathPattern {
 
 /// Whether any inline property map uses a variable bound by this MATCH. Such
 /// patterns keep their written order, so the variable is bound before use.
-fn inline_props_depend_on(patterns: &[PathPattern], local: &HashSet<String>) -> bool {
+fn inline_props_depend_on(patterns: &[PathPattern], local: &HashSet<Name>) -> bool {
     let uses_local = |e: &Option<Expr>| e.as_ref().is_some_and(|e| expr_vars(e).iter().any(|v| local.contains(v)));
     patterns.iter().any(|p| {
         uses_local(&p.start.properties)
@@ -277,12 +305,8 @@ impl<'e, 'g> Matcher<'e, 'g> {
     /// Plans a MATCH. `sample` is a representative input row: it tells which
     /// variables are already bound and gives values to estimate selectivity.
     pub fn new(env: &'e Env<'g>, patterns: &[PathPattern], filter: Option<&Expr>, sample: &Row) -> Self {
-        let local: HashSet<String> = patterns
-            .iter()
-            .flat_map(|p| p.variables())
-            .filter(|v| !sample.contains_key(*v))
-            .map(str::to_string)
-            .collect();
+        let local: HashSet<Name> =
+            patterns.iter().flat_map(|p| p.variables()).filter(|v| !sample.contains(v)).cloned().collect();
 
         let mut conjuncts = Vec::new();
         if let Some(f) = filter {
@@ -292,8 +316,11 @@ impl<'e, 'g> Matcher<'e, 'g> {
         let mut conj = Vec::new();
         let mut hints = Vec::new();
         for expr in conjuncts {
-            if let Some(h) = hint_from(&expr) {
+            if let Some(mut h) = hint_from(&expr) {
                 if local.contains(&h.var) {
+                    // range lookups can return a few nodes outside the range
+                    let exact = !matches!(h.lookup, Lookup::Range { .. } | Lookup::Prefix(..));
+                    h.implies = exact.then_some(conj.len());
                     add_hint(&mut hints, h);
                 }
             }
@@ -316,13 +343,13 @@ impl<'e, 'g> Matcher<'e, 'g> {
                 p
             })
             .collect();
-        let mut m =
-            Matcher { env, pats: Vec::new(), hidden: counter > 0, pre, conj, hints, max: Cell::new(usize::MAX) };
-        m.pats = if inline_props_depend_on(&patterns, &local) {
+        let mut m = Matcher { env, plan: Arc::new(Plan { pats: Vec::new(), pre, conj, hints }) };
+        let pats = if inline_props_depend_on(&patterns, &local) {
             patterns.into_iter().map(|p| m.written_order(p)).collect()
         } else {
-            m.plan(patterns, sample)
+            m.plan(patterns, sample, &mut counter)
         };
+        Arc::get_mut(&mut m.plan).expect("not shared yet").pats = pats;
         m
     }
 
@@ -334,15 +361,15 @@ impl<'e, 'g> Matcher<'e, 'g> {
 
     /// Estimated number of start candidates for node pattern `np`, given the
     /// variables in `bound`. Lower is better.
-    fn cost(&self, np: &NodePattern, bound: &HashSet<String>, sample: &Row) -> usize {
+    fn cost(&self, np: &NodePattern, bound: &HashSet<Name>, sample: &Row) -> usize {
         let g = self.env.graph;
         if np.variable.as_ref().is_some_and(|v| bound.contains(v)) {
             return 1;
         }
-        let ready = |deps: &[String]| deps.iter().all(|d| bound.contains(d));
+        let ready = |deps: &[Name]| deps.iter().all(|d| bound.contains(d));
         let mut best = np.labels.iter().map(|l| g.label_count(l)).min().unwrap_or(g.node_count()) + 2;
         if let Some(v) = &np.variable {
-            for h in self.hints.iter().filter(|h| &h.var == v && ready(&h.deps)) {
+            for h in self.plan.hints.iter().filter(|h| &h.var == v && ready(&h.deps)) {
                 let c = match &h.lookup {
                     Lookup::Id(_) => 1,
                     Lookup::IdIn(_) => 2,
@@ -421,7 +448,7 @@ impl<'e, 'g> Matcher<'e, 'g> {
         let v = np.variable.as_ref()?;
         let mut best = None;
         let mut max = max;
-        for h in self.hints.iter().filter(|h| &h.var == v && h.deps.iter().all(|d| row.contains_key(d))) {
+        for h in self.plan.hints.iter().filter(|h| &h.var == v && h.deps.iter().all(|d| row.contains(d))) {
             if let Some(n) = self.count_range(np, &h.lookup, row, max).filter(|n| *n < max) {
                 (best, max) = (Some(&h.lookup), n);
             }
@@ -432,7 +459,7 @@ impl<'e, 'g> Matcher<'e, 'g> {
 
     /// Estimated number of start candidates when a path is started from the
     /// relationship `rp` next to its start node (see [`Matcher::rel_candidates`]).
-    fn rel_cost(&self, rp: &RelPattern, bound: &HashSet<String>) -> usize {
+    fn rel_cost(&self, rp: &RelPattern, bound: &HashSet<Name>) -> usize {
         if rp.length.is_some() {
             return usize::MAX;
         }
@@ -441,7 +468,7 @@ impl<'e, 'g> Matcher<'e, 'g> {
                 return 1;
             }
             let ready = |h: &&Hint| &h.var == v && h.deps.iter().all(|d| bound.contains(d));
-            for h in self.hints.iter().filter(ready) {
+            for h in self.plan.hints.iter().filter(ready) {
                 match h.lookup {
                     Lookup::Id(_) => return 1,
                     Lookup::IdIn(_) => return 2,
@@ -467,8 +494,11 @@ impl<'e, 'g> Matcher<'e, 'g> {
         }
     }
 
-    fn plan(&mut self, patterns: Vec<PathPattern>, sample: &Row) -> Vec<Planned> {
-        let mut bound: HashSet<String> = sample.keys().cloned().collect();
+    fn plan(&self, patterns: Vec<PathPattern>, sample: &Row, counter: &mut usize) -> Vec<Planned> {
+        let mut bound: HashSet<Name> =
+            patterns.iter().flat_map(|p| p.variables()).filter(|v| sample.contains(v)).cloned().collect();
+        // variables of earlier clauses that lookups use
+        bound.extend(self.plan.hints.iter().flat_map(|h| &h.deps).filter(|d| sample.contains(d)).cloned());
         // shortest paths need their end nodes bound: they run after everything else
         let (shortest, mut remaining): (Vec<PathPattern>, Vec<PathPattern>) =
             patterns.into_iter().partition(|p| p.shortest.is_some());
@@ -492,7 +522,7 @@ impl<'e, 'g> Matcher<'e, 'g> {
             let (_, pi, i) = best;
             let mut p = remaining.remove(pi);
             for v in p.variables() {
-                bound.insert(v.to_string());
+                bound.insert(v.clone());
             }
             let len = p.steps.len();
             if i == 0 {
@@ -505,8 +535,8 @@ impl<'e, 'g> Matcher<'e, 'g> {
             } else {
                 let anchor = &mut p.steps[i - 1].1;
                 if anchor.variable.is_none() {
-                    anchor.variable = Some(format!("{HIDDEN_PREFIX}a{}", out.len()));
-                    self.hidden = true;
+                    anchor.variable = Some(Name::hidden(*counter));
+                    *counter += 1;
                 }
                 out.push(Planned { pat: reversed_prefix(&p, i), reversed: true, written: None });
                 out.push(Planned { pat: suffix(&p, i), reversed: false, written: None });
@@ -516,29 +546,22 @@ impl<'e, 'g> Matcher<'e, 'g> {
         out
     }
 
-    /// The matches for one input row (before the final projection): all of
-    /// them, or the first `max`.
-    pub fn run(&self, row: Row, max: usize) -> Result<Vec<Row>> {
-        self.max.set(max);
-        for c in &self.pre {
-            if !self.holds(&c.expr, &row)? {
-                return Ok(Vec::new());
-            }
+    /// Sends the matches for one input row to `out`, until it is full.
+    pub fn run(&self, row: &Row, out: &mut dyn Sink) -> Result<()> {
+        if self.admits(row)? {
+            self.match_patterns(0, &mut row.clone(), &mut Vec::new(), out)?;
         }
-        let mut out = Vec::new();
-        let mut used = Vec::new();
-        self.match_patterns(0, row, &mut used, &mut out)?;
-        if self.hidden {
-            for r in &mut out {
-                r.retain(|k, _| !k.starts_with(HIDDEN_PREFIX));
-            }
-        }
-        Ok(out)
+        Ok(())
     }
 
-    /// Whether the search has all the matches it was asked for.
-    fn done(&self, out: &[Row]) -> bool {
-        out.len() >= self.max.get()
+    /// Whether `row` passes the conjuncts that use no variable of the pattern.
+    fn admits(&self, row: &Row) -> Result<bool> {
+        for c in &self.plan.pre {
+            if !self.holds(&c.expr, row)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn holds(&self, e: &Expr, row: &Row) -> Result<bool> {
@@ -549,15 +572,23 @@ impl<'e, 'g> Matcher<'e, 'g> {
         }
     }
 
-    /// Binds `var` and runs the conjuncts it completes. `false` prunes the branch.
-    fn bind(&self, row: &mut Row, var: &Option<String>, val: Val) -> Result<bool> {
+    /// Binds `var` and runs the conjuncts it completes. `false` prunes the
+    /// branch. The caller unbinds it with [`Row::truncate`].
+    fn bind(&self, row: &mut Row, var: &Option<Name>, val: Val) -> Result<bool> {
+        self.bind_known(row, var, val, None)
+    }
+
+    /// [`Matcher::bind`], skipping the conjunct `known` to hold for `val`.
+    fn bind_known(&self, row: &mut Row, var: &Option<Name>, val: Val, known: Option<usize>) -> Result<bool> {
         let Some(v) = var else { return Ok(true) };
-        if row.insert(v.clone(), val).is_some() {
+        if row.contains(v) {
             return Ok(true); // already bound: its conjuncts already ran
         }
-        for c in &self.conj {
-            if c.vars.iter().any(|x| x == v)
-                && c.vars.iter().all(|x| row.contains_key(x))
+        row.insert(v, val);
+        for (i, c) in self.plan.conj.iter().enumerate() {
+            if known != Some(i)
+                && c.vars.contains(v)
+                && c.vars.iter().all(|x| row.contains(x))
                 && !self.holds(&c.expr, row)?
             {
                 return Ok(false);
@@ -566,31 +597,50 @@ impl<'e, 'g> Matcher<'e, 'g> {
         Ok(true)
     }
 
-    fn match_patterns(&self, pi: usize, row: Row, used: &mut Vec<RelId>, out: &mut Vec<Row>) -> Result<()> {
-        if pi == self.pats.len() {
-            out.push(row);
-            return Ok(());
+    // The functions below extend `row` while they search and leave it as they
+    // found it (except after an error, which ends the query).
+
+    fn match_patterns(&self, pi: usize, row: &mut Row, used: &mut Vec<RelId>, out: &mut dyn Sink) -> Result<()> {
+        if pi == self.plan.pats.len() {
+            return out.push(row);
         }
-        let p = &self.pats[pi].pat;
+        let p = &self.plan.pats[pi].pat;
         if let Some(kind) = p.shortest {
             return self.match_shortest(pi, kind, row, used, out);
         }
-        let check = NodeCheck::new(self.env, &p.start, &row)?;
+        let check = NodeCheck::new(self.env, &p.start, row)?;
         if check.never() {
             return Ok(());
         }
-        for nid in self.start_candidates(&p.start, p.steps.first().map(|(r, _)| r), &row)? {
-            if self.done(out) {
+        let starts = self.start_candidates(&p.start, p.steps.first().map(|(r, _)| r), row)?;
+        self.match_from(pi, &check, &starts.ids, starts.implies, row, used, out)
+    }
+
+    /// Matches path `pi` from each of `ids`.
+    #[allow(clippy::too_many_arguments)]
+    fn match_from(
+        &self,
+        pi: usize,
+        check: &NodeCheck,
+        ids: &[NodeId],
+        implies: Option<usize>,
+        row: &mut Row,
+        used: &mut Vec<RelId>,
+        out: &mut dyn Sink,
+    ) -> Result<()> {
+        let start = &self.plan.pats[pi].pat.start;
+        let bound = row.len();
+        for &nid in ids {
+            if out.full() {
                 break;
             }
             if !check.matches(self.env.graph, nid) {
                 continue;
             }
-            let mut r = row.clone();
-            if !self.bind(&mut r, &p.start.variable, Val::Node(nid))? {
-                continue;
+            if self.bind_known(row, &start.variable, Val::Node(nid), implies)? {
+                self.expand(pi, 0, nid, row, used, out)?;
             }
-            self.expand(pi, 0, nid, r, used, out)?;
+            row.truncate(bound);
         }
         Ok(())
     }
@@ -598,32 +648,32 @@ impl<'e, 'g> Matcher<'e, 'g> {
     /// Nodes the path starting at `np` may start from. `first` is the path's
     /// first relationship step, if any: when it is pinned or rarer than the
     /// node's label, candidates come from the relationships instead.
-    fn start_candidates(&self, np: &NodePattern, first: Option<&RelPattern>, row: &Row) -> Result<Vec<NodeId>> {
+    fn start_candidates(&self, np: &NodePattern, first: Option<&RelPattern>, row: &Row) -> Result<Starts> {
         let g = self.env.graph;
         if let Some(v) = &np.variable {
             if let Some(bound) = row.get(v) {
                 return match bound {
-                    Val::Node(id) => Ok(vec![*id]),
-                    Val::Null => Ok(vec![]),
+                    Val::Node(id) => Ok(vec![*id].into()),
+                    Val::Null => Ok(vec![].into()),
                     other => Err(type_err(format!("variable `{v}` is a {}, expected a NODE", other.type_name()))),
                 };
             }
-            let ready = |h: &&Hint| &h.var == v && h.deps.iter().all(|d| row.contains_key(d));
-            for h in self.hints.iter().filter(ready) {
+            let ready = |h: &&Hint| &h.var == v && h.deps.iter().all(|d| row.contains(d));
+            for h in self.plan.hints.iter().filter(ready) {
                 if let Some(ids) = self.lookup(np, &h.lookup, row)? {
-                    return Ok(ids);
+                    return Ok(Starts { ids, implies: h.implies });
                 }
             }
         }
         if let Some(Expr::Map(entries)) = &np.properties {
             for (k, e) in entries {
                 if let Some(ids) = self.lookup(np, &Lookup::Prop(k.clone(), e.clone()), row)? {
-                    return Ok(ids);
+                    return Ok(ids.into());
                 }
             }
         }
         if let Some(ids) = first.map(|rp| self.rel_by_id(rp, row)).transpose()?.flatten() {
-            return Ok(ids);
+            return Ok(ids.into());
         }
         let smallest = np.labels.iter().min_by_key(|l| g.label_count(l));
         let label_count = smallest.map_or(g.node_count(), |l| g.label_count(l));
@@ -631,18 +681,19 @@ impl<'e, 'g> Matcher<'e, 'g> {
         let typed = typed_rel.map_or(usize::MAX, |rp| rp.types.iter().map(|t| g.rel_type_count(t)).sum());
         // a range must be clearly shorter than the scan: its ids are sorted
         if let Some(ids) = self.range_candidates(np, row, label_count.min(typed.saturating_mul(2)) / 2) {
-            return Ok(ids);
+            return Ok(ids.into());
         }
         if let Some(rp) = typed_rel {
             // collecting endpoints costs a lookup per relationship: only worth
             // it when the type is clearly rarer than the scan it replaces
             if typed.saturating_mul(2) < label_count {
-                return Ok(self.rel_endpoints(rp, rp.types.iter().flat_map(|t| g.relationship_ids_with_type(t))));
+                let rels = rp.types.iter().flat_map(|t| g.relationship_ids_with_type(t));
+                return Ok(self.rel_endpoints(rp, rels).into());
             }
         }
         Ok(match smallest {
-            Some(label) => g.node_ids_with_label(label),
-            None => g.node_ids(),
+            Some(label) => g.node_ids_with_label(label).into(),
+            None => g.node_ids().into(),
         })
     }
 
@@ -657,8 +708,8 @@ impl<'e, 'g> Matcher<'e, 'g> {
                 _ => None, // the expansion reports the type error, or matches nothing
             });
         }
-        let ready = |h: &&Hint| &h.var == v && h.deps.iter().all(|d| row.contains_key(d));
-        for h in self.hints.iter().filter(ready) {
+        let ready = |h: &&Hint| &h.var == v && h.deps.iter().all(|d| row.contains(d));
+        for h in self.plan.hints.iter().filter(ready) {
             let ids = match &h.lookup {
                 Lookup::Id(e) => match id_of(&self.env.eval(e, row)?) {
                     Some(id) => id.into_iter().collect::<Vec<_>>(),
@@ -712,7 +763,7 @@ impl<'e, 'g> Matcher<'e, 'g> {
                 Val::Null => Some(Vec::new()),
                 Val::List(items) => {
                     let mut ids = Vec::with_capacity(items.len());
-                    for item in &items {
+                    for item in items.iter() {
                         match id_of(item) {
                             Some(id) => ids.extend(id.filter(|id| g.node(*id).is_some())),
                             None => return Ok(None),
@@ -740,8 +791,8 @@ impl<'e, 'g> Matcher<'e, 'g> {
                     Val::Null => Some(Vec::new()),
                     Val::List(items) => {
                         let mut ids = Vec::new();
-                        for item in items {
-                            match by_prop(k, item) {
+                        for item in items.iter() {
+                            match by_prop(k, item.clone()) {
                                 Some(found) => ids.extend(found),
                                 None => return Ok(None),
                             }
@@ -761,32 +812,54 @@ impl<'e, 'g> Matcher<'e, 'g> {
         pi: usize,
         step: usize,
         cur: NodeId,
-        row: Row,
+        row: &mut Row,
         used: &mut Vec<RelId>,
-        out: &mut Vec<Row>,
+        out: &mut dyn Sink,
     ) -> Result<()> {
-        let planned = &self.pats[pi];
+        let planned = &self.plan.pats[pi];
         let p = &planned.pat;
+        let bound = row.len();
         if step == p.steps.len() {
-            let mut row = row;
             if let Some(written) = &planned.written {
-                let path = self.assemble(written, &row)?;
-                if !self.bind(&mut row, &written.name, path)? {
+                let path = self.assemble(written, row)?;
+                if !self.bind(row, &written.name, path)? {
+                    row.truncate(bound);
                     return Ok(());
                 }
             }
-            return self.match_patterns(pi + 1, row, used, out);
+            self.match_patterns(pi + 1, row, used, out)?;
+            row.truncate(bound);
+            return Ok(());
         }
         let (rp, np) = &p.steps[step];
-        let Some(st) = StepCtx::new(self.env, rp, np, &row)? else { return Ok(()) };
+        let Some(st) = StepCtx::new(self.env, rp, np, row)? else { return Ok(()) };
         if let Some(len) = rp.length {
-            return self.expand_var(pi, step, &st, len, cur, &row, used, out);
+            self.reach_var(pi, step, &st, len, cur, row, used, &[], out)?;
+            let first = if len.max == Some(0) { Vec::new() } else { st.edges(self.env.graph, cur, used) };
+            return self.expand_var(pi, step, &st, len, first, row, used, out);
         }
-        for (rid, other) in st.edges(self.env.graph, cur, used) {
-            if self.done(out) {
+        let edges = st.edges(self.env.graph, cur, used);
+        self.expand_edges(pi, step, &st, &edges, row, used, out)
+    }
+
+    /// Takes each of `edges` as the relationship of a single-relationship step.
+    #[allow(clippy::too_many_arguments)]
+    fn expand_edges(
+        &self,
+        pi: usize,
+        step: usize,
+        st: &StepCtx<'_>,
+        edges: &[(RelId, NodeId)],
+        row: &mut Row,
+        used: &mut Vec<RelId>,
+        out: &mut dyn Sink,
+    ) -> Result<()> {
+        let bound = row.len();
+        for &(rid, other) in edges {
+            if out.full() {
                 break;
             }
-            match st.bound_rel {
+            match &st.bound_rel {
                 None => {}
                 Some(Val::Rel(b)) if *b == rid => {}
                 Some(Val::Rel(_) | Val::Null) => continue,
@@ -795,20 +868,21 @@ impl<'e, 'g> Matcher<'e, 'g> {
             if !st.reached_ok(self.env.graph, other)? {
                 continue;
             }
-            let mut r = row.clone();
-            if !self.bind(&mut r, &rp.variable, Val::Rel(rid))? || !self.bind(&mut r, &np.variable, Val::Node(other))? {
-                continue;
+            if self.bind(row, &st.rel.variable, Val::Rel(rid))?
+                && self.bind(row, &st.node.variable, Val::Node(other))?
+            {
+                used.push(rid);
+                self.expand(pi, step + 1, other, row, used, out)?;
+                used.pop();
             }
-            used.push(rid);
-            self.expand(pi, step + 1, other, r, used, out)?;
-            used.pop();
+            row.truncate(bound);
         }
         Ok(())
     }
 
-    /// Depth-first expansion of a variable-length step. Paths can be as long
-    /// as the graph, so the pending branches are kept in a `Vec`, not on the
-    /// call stack.
+    /// Depth-first expansion of a variable-length step through each of the
+    /// relationships `first` of its start node. Paths can be as long as the
+    /// graph, so the pending branches are kept in a `Vec`, not on the call stack.
     #[allow(clippy::too_many_arguments)]
     fn expand_var(
         &self,
@@ -816,29 +890,29 @@ impl<'e, 'g> Matcher<'e, 'g> {
         step: usize,
         st: &StepCtx<'_>,
         len: VarLength,
-        start: NodeId,
-        row: &Row,
+        first: Vec<(RelId, NodeId)>,
+        row: &mut Row,
         used: &mut Vec<RelId>,
-        out: &mut Vec<Row>,
+        out: &mut dyn Sink,
     ) -> Result<()> {
-        // relationships to follow from the node at each depth of the current path
-        let branches = |cur: NodeId, depth: usize, used: &[RelId]| {
-            let deeper = len.max.is_none_or(|m| depth < m as usize);
-            if deeper { st.edges(self.env.graph, cur, used) } else { Vec::new() }.into_iter()
-        };
         // relationships taken so far, in traversal order
         let mut trail = Vec::new();
-        self.reach_var(pi, step, st, len, start, row, used, &trail, out)?;
-        let mut pending = vec![branches(start, 0, used)];
+        // relationships to follow from the node at each depth of the current path
+        let mut pending = vec![first.into_iter()];
         while let Some(edges) = pending.last_mut() {
-            if self.done(out) {
+            if out.full() {
                 break; // the callers stop too, so `used` is not read again
             }
             if let Some((rid, other)) = edges.next() {
                 used.push(rid);
                 trail.push(rid);
                 self.reach_var(pi, step, st, len, other, row, used, &trail, out)?;
-                pending.push(branches(other, trail.len(), used));
+                if len.max.is_none_or(|m| trail.len() < m as usize) {
+                    pending.push(st.edges(self.env.graph, other, used).into_iter());
+                } else {
+                    trail.pop();
+                    used.pop();
+                }
             } else {
                 pending.pop();
                 // the first entry leaves the start node, which no relationship led to
@@ -860,35 +934,40 @@ impl<'e, 'g> Matcher<'e, 'g> {
         st: &StepCtx<'_>,
         len: VarLength,
         cur: NodeId,
-        row: &Row,
+        row: &mut Row,
         used: &mut Vec<RelId>,
         trail: &[RelId],
-        out: &mut Vec<Row>,
+        out: &mut dyn Sink,
     ) -> Result<()> {
         if trail.len() < len.min as usize || !st.reached_ok(self.env.graph, cur)? {
             return Ok(());
         }
-        let mut r = row.clone();
+        let bound = row.len();
         if st.rel.variable.is_some() {
             let mut rels: Vec<Val> = trail.iter().map(|r| Val::Rel(*r)).collect();
-            if self.pats[pi].reversed {
+            if self.plan.pats[pi].reversed {
                 rels.reverse();
             }
-            let list = Val::List(rels);
-            if st.bound_rel.is_some_and(|b| *b != list) || !self.bind(&mut r, &st.rel.variable, list)? {
+            let list = Val::list(rels);
+            if st.bound_rel.as_ref().is_some_and(|b| *b != list) {
+                return Ok(());
+            }
+            if !self.bind(row, &st.rel.variable, list)? {
+                row.truncate(bound);
                 return Ok(());
             }
         }
-        if self.bind(&mut r, &st.node.variable, Val::Node(cur))? {
-            self.expand(pi, step + 1, cur, r, used, out)?;
+        if self.bind(row, &st.node.variable, Val::Node(cur))? {
+            self.expand(pi, step + 1, cur, row, used, out)?;
         }
+        row.truncate(bound);
         Ok(())
     }
 
     /// Builds the value of a named path from the elements bound in `row`.
     fn assemble(&self, written: &PathPattern, row: &Row) -> Result<Val> {
         let g = self.env.graph;
-        let get = |v: &Option<String>| v.as_ref().and_then(|v| row.get(v)).cloned().unwrap_or(Val::Null);
+        let get = |v: &Option<Name>| v.as_ref().and_then(|v| row.get(v)).cloned().unwrap_or(Val::Null);
         let Val::Node(first) = get(&written.start.variable) else {
             return Err(type_err("a path must start with a node"));
         };
@@ -901,8 +980,8 @@ impl<'e, 'g> Matcher<'e, 'g> {
                     nodes.push(n);
                 }
                 Val::List(items) => {
-                    for item in items {
-                        let Val::Rel(r) = item else { return Err(type_err("a path relationship is not bound")) };
+                    for item in items.iter() {
+                        let Val::Rel(r) = *item else { return Err(type_err("a path relationship is not bound")) };
                         let rel = g.relationship(r).ok_or_else(|| type_err("a path relationship has been deleted"))?;
                         let cur = *nodes.last().expect("starts with a node");
                         nodes.push(if rel.start_node == cur { rel.end_node } else { rel.start_node });
@@ -914,7 +993,7 @@ impl<'e, 'g> Matcher<'e, 'g> {
                 }
             }
         }
-        Ok(Val::Path { nodes, rels })
+        Ok(Val::path(nodes, rels))
     }
 
     /// `shortestPath((a)-[*..n]->(b))` / `allShortestPaths(...)`.
@@ -922,59 +1001,72 @@ impl<'e, 'g> Matcher<'e, 'g> {
         &self,
         pi: usize,
         kind: Shortest,
-        row: Row,
+        row: &mut Row,
         used: &mut Vec<RelId>,
-        out: &mut Vec<Row>,
+        out: &mut dyn Sink,
     ) -> Result<()> {
         let g = self.env.graph;
-        let p = &self.pats[pi].pat;
+        let p = &self.plan.pats[pi].pat;
         let (rp, end) = &p.steps[0];
         let len = rp.length.unwrap_or(VarLength { min: 1, max: Some(1) });
-        let start_check = NodeCheck::new(self.env, &p.start, &row)?;
+        let start_check = NodeCheck::new(self.env, &p.start, row)?;
         if start_check.never() {
             return Ok(());
         }
-        for s in self.start_candidates(&p.start, None, &row)? {
-            if self.done(out) {
+        let bound = row.len();
+        let starts = self.start_candidates(&p.start, None, row)?;
+        for s in starts.ids {
+            if out.full() {
                 break;
             }
-            if !start_check.matches(g, s) {
+            row.truncate(bound);
+            if !start_check.matches(g, s) || !self.bind_known(row, &p.start.variable, Val::Node(s), starts.implies)? {
                 continue;
             }
-            let mut r1 = row.clone();
-            if !self.bind(&mut r1, &p.start.variable, Val::Node(s))? {
-                continue;
-            }
-            let Some(st) = StepCtx::new(self.env, rp, end, &r1)? else { return Ok(()) };
-            for e in self.start_candidates(end, None, &r1)? {
-                if self.done(out) {
+            let Some(st) = StepCtx::new(self.env, rp, end, row)? else { break };
+            let with_start = row.len();
+            let ends = self.start_candidates(end, None, row)?;
+            for e in ends.ids {
+                if out.full() {
                     break;
                 }
-                if !st.node_ok(g, e)? {
+                row.truncate(with_start);
+                if !st.node_ok(g, e)? || !self.bind_known(row, &end.variable, Val::Node(e), ends.implies)? {
                     continue;
                 }
-                let mut r2 = r1.clone();
-                if !self.bind(&mut r2, &end.variable, Val::Node(e))? {
-                    continue;
-                }
+                let with_end = row.len();
                 for (nodes, rels) in st.paths_between(g, s, e, len, kind == Shortest::All, p.weight.as_deref(), used)? {
-                    let list = Val::List(rels.iter().map(|r| Val::Rel(*r)).collect());
-                    if st.bound_rel.is_some_and(|b| *b != list) {
+                    row.truncate(with_end);
+                    let list = Val::list(rels.iter().map(|r| Val::Rel(*r)).collect());
+                    if st.bound_rel.as_ref().is_some_and(|b| *b != list) {
                         continue;
                     }
-                    let mut r3 = r2.clone();
-                    if !self.bind(&mut r3, &rp.variable, list)?
-                        || !self.bind(&mut r3, &p.name, Val::Path { nodes, rels: rels.clone() })?
+                    if !self.bind(row, &rp.variable, list)?
+                        || !self.bind(row, &p.name, Val::path(nodes, rels.clone()))?
                     {
                         continue;
                     }
                     used.extend(&rels);
-                    self.match_patterns(pi + 1, r3, used, out)?;
+                    self.match_patterns(pi + 1, row, used, out)?;
                     used.truncate(used.len() - rels.len());
                 }
             }
         }
+        row.truncate(bound);
         Ok(())
+    }
+}
+
+/// Start candidates of a path.
+struct Starts {
+    ids: Vec<NodeId>,
+    /// See [`Hint::implies`].
+    implies: Option<usize>,
+}
+
+impl From<Vec<NodeId>> for Starts {
+    fn from(ids: Vec<NodeId>) -> Self {
+        Starts { ids, implies: None }
     }
 }
 
@@ -984,15 +1076,15 @@ struct StepCtx<'a> {
     node: &'a NodePattern,
     /// Allowed relationship types; empty means any.
     types: Vec<u32>,
-    rel_props: Option<BTreeMap<String, Val>>,
+    rel_props: Option<Arc<BTreeMap<String, Val>>>,
     node_check: NodeCheck,
-    bound_rel: Option<&'a Val>,
-    bound_node: Option<&'a Val>,
+    bound_rel: Option<Val>,
+    bound_node: Option<Val>,
 }
 
 impl<'a> StepCtx<'a> {
     /// `None` when nothing can match (an unknown type or label).
-    fn new(env: &Env<'_>, rel: &'a RelPattern, node: &'a NodePattern, row: &'a Row) -> Result<Option<Self>> {
+    fn new(env: &Env<'_>, rel: &'a RelPattern, node: &'a NodePattern, row: &Row) -> Result<Option<Self>> {
         let types: Vec<u32> = rel.types.iter().filter_map(|t| env.graph.rel_type_id(t)).collect();
         if !rel.types.is_empty() && types.is_empty() {
             return Ok(None);
@@ -1007,8 +1099,8 @@ impl<'a> StepCtx<'a> {
             types,
             rel_props: eval_props(env, &rel.properties, row)?,
             node_check,
-            bound_rel: rel.variable.as_ref().and_then(|v| row.get(v)),
-            bound_node: node.variable.as_ref().and_then(|v| row.get(v)),
+            bound_rel: rel.variable.as_ref().and_then(|v| row.get(v)).cloned(),
+            bound_node: node.variable.as_ref().and_then(|v| row.get(v)).cloned(),
         }))
     }
 
@@ -1059,7 +1151,7 @@ impl<'a> StepCtx<'a> {
     /// Whether `n` can be the step's end node: the node pattern matches and,
     /// if its variable is bound, it is that node.
     fn node_ok(&self, g: &Graph, n: NodeId) -> Result<bool> {
-        match self.bound_node {
+        match &self.bound_node {
             None => {}
             Some(Val::Node(b)) if *b == n => {}
             Some(Val::Node(_) | Val::Null) => return Ok(false),
@@ -1195,7 +1287,7 @@ fn rel_weight(g: &Graph, rid: RelId, key: &str) -> Result<f64> {
     Ok(w)
 }
 
-fn eval_props(env: &Env<'_>, expr: &Option<Expr>, row: &Row) -> Result<Option<BTreeMap<String, Val>>> {
+fn eval_props(env: &Env<'_>, expr: &Option<Expr>, row: &Row) -> Result<Option<Arc<BTreeMap<String, Val>>>> {
     match expr {
         None => Ok(None),
         Some(e) => match env.eval(e, row)? {
@@ -1223,7 +1315,7 @@ fn props_equal(expected: &BTreeMap<String, Val>, props: &Properties) -> bool {
 struct NodeCheck {
     /// `None` when a required label does not exist: nothing can match.
     labels: Option<Vec<LabelId>>,
-    props: Option<BTreeMap<String, Val>>,
+    props: Option<Arc<BTreeMap<String, Val>>>,
 }
 
 impl NodeCheck {

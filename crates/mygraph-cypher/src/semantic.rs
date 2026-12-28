@@ -23,7 +23,7 @@ fn check_pattern_size(patterns: &[PathPattern]) -> Result<()> {
 }
 
 pub fn check_query(q: &Query) -> Result<()> {
-    let mut first_columns: Option<Vec<String>> = None;
+    let mut first_columns: Option<Vec<Name>> = None;
     for (i, part) in q.parts.iter().enumerate() {
         let columns = check_single(part)?;
         if q.parts.len() > 1 {
@@ -39,18 +39,19 @@ pub fn check_query(q: &Query) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn union_columns_error(first: &[String], other: &[String]) -> MyGraphError {
+pub(crate) fn union_columns_error<S: AsRef<str>>(first: &[S], other: &[S]) -> MyGraphError {
+    let join = |names: &[S]| names.iter().map(S::as_ref).collect::<Vec<_>>().join(", ");
     MyGraphError::Semantic(format!(
         "all parts of a UNION must return the same columns in the same order: [{}] vs [{}]",
-        first.join(", "),
-        other.join(", ")
+        join(first),
+        join(other)
     ))
 }
 
 /// Checks one part of a query. Returns its column names when they are known
 /// statically (a final RETURN without `*`).
-fn check_single(q: &SingleQuery) -> Result<Option<Vec<String>>> {
-    let mut scope: HashSet<String> = HashSet::new();
+fn check_single(q: &SingleQuery) -> Result<Option<Vec<Name>>> {
+    let mut scope: HashSet<Name> = HashSet::new();
     let mut columns = None;
     for clause in &q.clauses {
         match clause {
@@ -58,7 +59,7 @@ fn check_single(q: &SingleQuery) -> Result<Option<Vec<String>>> {
                 check_pattern_size(patterns)?;
                 for p in patterns {
                     for v in p.variables() {
-                        scope.insert(v.to_string());
+                        scope.insert(v.clone());
                     }
                 }
                 check_patterns(patterns, &scope)?;
@@ -96,7 +97,7 @@ fn check_single(q: &SingleQuery) -> Result<Option<Vec<String>>> {
                         }
                     }
                     for v in p.variables() {
-                        scope.insert(v.to_string());
+                        scope.insert(v.clone());
                     }
                 }
                 check_patterns(patterns, &scope)?;
@@ -106,17 +107,18 @@ fn check_single(q: &SingleQuery) -> Result<Option<Vec<String>>> {
                 check_merge_pattern(pattern, &scope)?;
                 check_patterns(std::slice::from_ref(pattern), &scope)?;
                 for v in pattern.variables() {
-                    scope.insert(v.to_string());
+                    scope.insert(v.clone());
                 }
                 check_set_items(on_create, &scope)?;
                 check_set_items(on_match, &scope)?;
             }
             Clause::Set { items } => check_set_items(items, &scope)?,
-            Clause::Call { procedure, args, yields, filter } => {
+            Clause::Call { procedure, args, yields, columns, filter } => {
                 for a in args {
                     check_expr(a, &scope, false)?;
                 }
-                for v in call_columns(procedure, args.len(), yields.as_deref())? {
+                check_call(procedure, args.len(), yields.as_deref(), columns)?;
+                for v in columns {
                     if !scope.insert(v.clone()) {
                         return Err(MyGraphError::Semantic(format!(
                             "variable `{v}` is already declared; rename it with `YIELD … AS`"
@@ -162,13 +164,13 @@ fn check_single(q: &SingleQuery) -> Result<Option<Vec<String>>> {
     Ok(columns)
 }
 
-/// The variables a `CALL` binds (also its columns when it runs on its own).
-/// Checks that the procedure exists, its arity and the `YIELD` names.
-pub(crate) fn call_columns(
+/// Checks that the procedure of a `CALL` exists, its arity and the `YIELD` names.
+fn check_call(
     procedure: &str,
     nargs: usize,
-    yields: Option<&[(String, Option<String>)]>,
-) -> Result<Vec<String>> {
+    yields: Option<&[(String, Option<Name>)]>,
+    columns: &[Name],
+) -> Result<()> {
     let p = crate::executor::procedure(procedure)
         .ok_or_else(|| MyGraphError::Semantic(format!("there is no procedure `{procedure}`")))?;
     if nargs != p.arity {
@@ -177,9 +179,7 @@ pub(crate) fn call_columns(
             p.name, p.arity
         )));
     }
-    let Some(items) = yields else { return Ok(p.outputs.iter().map(|o| o.to_string()).collect()) };
-    let mut out = Vec::new();
-    for (name, alias) in items {
+    for (i, (name, _)) in yields.unwrap_or_default().iter().enumerate() {
         if !p.outputs.contains(&name.as_str()) {
             return Err(MyGraphError::Semantic(format!(
                 "procedure `{}` has no output `{name}`; it yields {}",
@@ -187,16 +187,14 @@ pub(crate) fn call_columns(
                 p.outputs.join(", ")
             )));
         }
-        let v = alias.clone().unwrap_or_else(|| name.clone());
-        if out.contains(&v) {
-            return Err(MyGraphError::Semantic(format!("`{v}` is yielded twice")));
+        if columns[..i].contains(&columns[i]) {
+            return Err(MyGraphError::Semantic(format!("`{}` is yielded twice", columns[i])));
         }
-        out.push(v);
     }
-    Ok(out)
+    Ok(())
 }
 
-fn check_set_items(items: &[SetItem], scope: &HashSet<String>) -> Result<()> {
+fn check_set_items(items: &[SetItem], scope: &HashSet<Name>) -> Result<()> {
     for item in items {
         match item {
             SetItem::Property { variable, value, .. }
@@ -211,7 +209,7 @@ fn check_set_items(items: &[SetItem], scope: &HashSet<String>) -> Result<()> {
     Ok(())
 }
 
-fn check_merge_pattern(p: &PathPattern, scope: &HashSet<String>) -> Result<()> {
+fn check_merge_pattern(p: &PathPattern, scope: &HashSet<Name>) -> Result<()> {
     let err = |m: String| Err(MyGraphError::Semantic(m));
     if p.name.is_some() || p.shortest.is_some() {
         return err("named paths and shortestPath are not supported in MERGE".into());
@@ -243,7 +241,7 @@ fn check_merge_pattern(p: &PathPattern, scope: &HashSet<String>) -> Result<()> {
     Ok(())
 }
 
-fn check_var(v: &str, scope: &HashSet<String>) -> Result<()> {
+fn check_var(v: &Name, scope: &HashSet<Name>) -> Result<()> {
     if scope.contains(v) {
         Ok(())
     } else {
@@ -251,7 +249,7 @@ fn check_var(v: &str, scope: &HashSet<String>) -> Result<()> {
     }
 }
 
-fn check_patterns(patterns: &[PathPattern], scope: &HashSet<String>) -> Result<()> {
+fn check_patterns(patterns: &[PathPattern], scope: &HashSet<Name>) -> Result<()> {
     for p in patterns {
         let props = std::iter::once(&p.start.properties)
             .chain(p.steps.iter().flat_map(|(r, n)| [&r.properties, &n.properties]));
@@ -263,8 +261,8 @@ fn check_patterns(patterns: &[PathPattern], scope: &HashSet<String>) -> Result<(
 }
 
 /// Returns the scope visible after the projection.
-fn check_projection(p: &Projection, scope: &HashSet<String>) -> Result<HashSet<String>> {
-    let mut out: HashSet<String> = if p.star { scope.clone() } else { HashSet::new() };
+fn check_projection(p: &Projection, scope: &HashSet<Name>) -> Result<HashSet<Name>> {
+    let mut out: HashSet<Name> = if p.star { scope.clone() } else { HashSet::new() };
     let mut seen = HashSet::new();
     for item in &p.items {
         check_expr(&item.expr, scope, true)?;
@@ -276,7 +274,7 @@ fn check_projection(p: &Projection, scope: &HashSet<String>) -> Result<HashSet<S
     if p.star && scope.is_empty() {
         return Err(MyGraphError::Semantic("`*` is not allowed when there are no variables in scope".into()));
     }
-    let sort_scope: HashSet<String> = scope.union(&out).cloned().collect();
+    let sort_scope: HashSet<Name> = scope.union(&out).cloned().collect();
     for s in &p.order_by {
         check_expr(&s.expr, &sort_scope, true)?;
     }
@@ -286,7 +284,7 @@ fn check_projection(p: &Projection, scope: &HashSet<String>) -> Result<HashSet<S
     Ok(out)
 }
 
-fn check_expr(e: &Expr, scope: &HashSet<String>, aggregates_allowed: bool) -> Result<()> {
+fn check_expr(e: &Expr, scope: &HashSet<Name>, aggregates_allowed: bool) -> Result<()> {
     let mut err = None;
     e.walk(&mut |sub| {
         if err.is_some() {

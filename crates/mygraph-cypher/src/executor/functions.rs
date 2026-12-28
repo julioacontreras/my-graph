@@ -66,7 +66,7 @@ pub(crate) fn call(env: &Env<'_>, name: &str, args: Vec<Val>) -> Result<Val> {
                     None => break,
                 };
             }
-            return Ok(Val::List(out));
+            return Ok(Val::list(out));
         }
         _ => {}
     }
@@ -95,7 +95,7 @@ pub(crate) fn call(env: &Env<'_>, name: &str, args: Vec<Val>) -> Result<Val> {
         "labels" => {
             one(&args)?;
             match &args[0] {
-                Val::Node(id) => Val::List(
+                Val::Node(id) => Val::list(
                     g.node(*id)
                         .map(|node| g.node_label_names(node).into_iter().map(Val::Str).collect())
                         .unwrap_or_default(),
@@ -141,23 +141,23 @@ pub(crate) fn call(env: &Env<'_>, name: &str, args: Vec<Val>) -> Result<Val> {
                 }
             };
             if n == "keys" {
-                Val::List(props.into_iter().map(|(k, _)| Val::Str(k)).collect())
+                Val::list(props.into_iter().map(|(k, _)| Val::Str(k)).collect())
             } else {
-                Val::Map(props.into_iter().collect())
+                Val::map(props.into_iter().collect())
             }
         }
         "nodes" | "relationships" | "rels" => {
             one(&args)?;
             match &args[0] {
-                Val::Path { nodes, .. } if n == "nodes" => Val::List(nodes.iter().map(|x| Val::Node(*x)).collect()),
-                Val::Path { rels, .. } => Val::List(rels.iter().map(|x| Val::Rel(*x)).collect()),
+                Val::Path(p) if n == "nodes" => Val::list(p.nodes.iter().map(|x| Val::Node(*x)).collect()),
+                Val::Path(p) => Val::list(p.rels.iter().map(|x| Val::Rel(*x)).collect()),
                 other => return Err(type_err(format!("{n}() expects a PATH, got {}", other.type_name()))),
             }
         }
         "size" | "length" => {
             one(&args)?;
             match &args[0] {
-                Val::Path { rels, .. } if n == "length" => Val::Int(rels.len() as i64),
+                Val::Path(p) if n == "length" => Val::Int(p.rels.len() as i64),
                 Val::List(l) => Val::Int(l.len() as i64),
                 Val::Str(s) => Val::Int(s.chars().count() as i64),
                 other => {
@@ -212,13 +212,13 @@ pub(crate) fn call(env: &Env<'_>, name: &str, args: Vec<Val>) -> Result<Val> {
         "split" => {
             arity(n, &args, 2, 2)?;
             let (s, d) = (expect_str(n, &args[0])?, expect_str(n, &args[1])?);
-            Val::List(s.split(d).map(|p| Val::Str(p.to_string())).collect())
+            Val::list(s.split(d).map(|p| Val::Str(p.to_string())).collect())
         }
         "reverse" => {
             one(&args)?;
             match &args[0] {
                 Val::Str(s) => Val::Str(s.chars().rev().collect()),
-                Val::List(l) => Val::List(l.iter().rev().cloned().collect()),
+                Val::List(l) => Val::list(l.iter().rev().cloned().collect()),
                 other => {
                     return Err(type_err(format!("reverse() expects a LIST or STRING, got {}", other.type_name())))
                 }
@@ -311,7 +311,7 @@ pub(crate) fn call(env: &Env<'_>, name: &str, args: Vec<Val>) -> Result<Val> {
             match n {
                 "head" => l.first().cloned().unwrap_or(Val::Null),
                 "last" => l.last().cloned().unwrap_or(Val::Null),
-                _ => Val::List(l.iter().skip(1).cloned().collect()),
+                _ => Val::list(l.iter().skip(1).cloned().collect()),
             }
         }
         _ => return Err(MyGraphError::Semantic(format!("unknown function `{name}`"))),

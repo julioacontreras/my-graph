@@ -3,15 +3,17 @@
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use mygraph_core::{Graph, MyGraphError, NodeId, RelId, Result, Value, MAX_VALUE_NESTING};
 use regex::Regex;
 
-use crate::ast::{is_aggregate_function, BinaryOp, Expr, UnaryOp};
+use crate::ast::{is_aggregate_function, BinaryOp, Expr, Name, UnaryOp};
 use crate::executor::functions;
 
 /// Executor-internal value. Unlike [`Value`], nodes and relationships are
 /// references by id, so bindings stay cheap and always see current data.
+/// Lists, maps and paths are shared: copying a row does not copy them.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Val {
     Null,
@@ -20,24 +22,105 @@ pub(crate) enum Val {
     Float(f64),
     Str(String),
     Bytes(Vec<u8>),
-    List(Vec<Val>),
-    Map(BTreeMap<String, Val>),
+    List(Arc<Vec<Val>>),
+    Map(Arc<BTreeMap<String, Val>>),
     Node(NodeId),
     Rel(RelId),
-    /// `nodes.len() == rels.len() + 1`; rel `i` joins nodes `i` and `i + 1`.
-    Path {
-        nodes: Vec<NodeId>,
-        rels: Vec<RelId>,
-    },
+    Path(Arc<PathIds>),
 }
 
-pub(crate) type Row = HashMap<String, Val>;
+/// `nodes.len() == rels.len() + 1`; rel `i` joins nodes `i` and `i + 1`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PathIds {
+    pub nodes: Vec<NodeId>,
+    pub rels: Vec<RelId>,
+}
+
+/// The variables bound so far, in the order they were bound. Queries have few
+/// variables, so a linear search beats hashing, and a copy is one allocation.
+#[derive(Debug, Default)]
+pub(crate) struct Row(Vec<(u32, Val)>);
+
+impl Clone for Row {
+    /// Leaves room for the next variables: most copies are made to add some.
+    fn clone(&self) -> Self {
+        let mut vars = Vec::with_capacity(self.0.len() + 2);
+        vars.extend(self.0.iter().cloned());
+        Row(vars)
+    }
+}
+
+impl Row {
+    pub fn new() -> Self {
+        Row::default()
+    }
+
+    pub fn get(&self, name: &Name) -> Option<&Val> {
+        self.0.iter().find(|(id, _)| *id == name.id()).map(|(_, v)| v)
+    }
+
+    pub fn contains(&self, name: &Name) -> bool {
+        self.get(name).is_some()
+    }
+
+    /// Binds `name`, replacing its previous value.
+    pub fn insert(&mut self, name: &Name, v: Val) {
+        match self.0.iter_mut().find(|(id, _)| *id == name.id()) {
+            Some((_, old)) => *old = v,
+            None => self.0.push((name.id(), v)),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Unbinds every variable bound since the row had `len` of them.
+    pub fn truncate(&mut self, len: usize) {
+        self.0.truncate(len);
+    }
+
+    pub fn ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.0.iter().map(|(id, _)| *id)
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &Val> {
+        self.0.iter().map(|(_, v)| v)
+    }
+
+    /// A copy without the variables added by the executor.
+    pub fn visible(&self) -> Row {
+        Row(self.0.iter().filter(|(id, _)| !Name::is_hidden_id(*id)).cloned().collect())
+    }
+
+    /// Binds everything `other` binds, replacing previous values.
+    pub fn extend(&mut self, other: &Row) {
+        for (id, v) in &other.0 {
+            match self.0.iter_mut().find(|(i, _)| i == id) {
+                Some((_, old)) => *old = v.clone(),
+                None => self.0.push((*id, v.clone())),
+            }
+        }
+    }
+}
 
 pub(crate) fn type_err(msg: impl Into<String>) -> MyGraphError {
     MyGraphError::Type(msg.into())
 }
 
 impl Val {
+    pub fn list(items: Vec<Val>) -> Val {
+        Val::List(Arc::new(items))
+    }
+
+    pub fn map(entries: BTreeMap<String, Val>) -> Val {
+        Val::Map(Arc::new(entries))
+    }
+
+    pub fn path(nodes: Vec<NodeId>, rels: Vec<RelId>) -> Val {
+        Val::Path(Arc::new(PathIds { nodes, rels }))
+    }
+
     pub fn from_value(v: &Value) -> Val {
         match v {
             Value::Null => Val::Null,
@@ -46,14 +129,13 @@ impl Val {
             Value::Float(f) => Val::Float(*f),
             Value::String(s) => Val::Str(s.clone()),
             Value::Bytes(b) => Val::Bytes(b.clone()),
-            Value::List(l) => Val::List(l.iter().map(Val::from_value).collect()),
-            Value::Map(m) => Val::Map(m.iter().map(|(k, v)| (k.clone(), Val::from_value(v))).collect()),
+            Value::List(l) => Val::list(l.iter().map(Val::from_value).collect()),
+            Value::Map(m) => Val::map(m.iter().map(|(k, v)| (k.clone(), Val::from_value(v))).collect()),
             Value::Node(n) => Val::Node(n.id),
             Value::Relationship(r) => Val::Rel(r.id),
-            Value::Path(p) => Val::Path {
-                nodes: p.nodes.iter().map(|n| n.id).collect(),
-                rels: p.relationships.iter().map(|r| r.id).collect(),
-            },
+            Value::Path(p) => {
+                Val::path(p.nodes.iter().map(|n| n.id).collect(), p.relationships.iter().map(|r| r.id).collect())
+            }
         }
     }
 
@@ -83,9 +165,13 @@ impl Val {
             Val::Float(f) => Value::Float(f),
             Val::Str(s) => Value::String(s),
             Val::Bytes(b) => Value::Bytes(b),
-            Val::List(l) => Value::List(l.into_iter().map(Val::into_property).collect::<Result<_>>()?),
-            Val::Map(m) => Value::Map(m.into_iter().map(|(k, v)| Ok((k, v.into_property()?))).collect::<Result<_>>()?),
-            Val::Node(_) | Val::Rel(_) | Val::Path { .. } => {
+            Val::List(l) => {
+                Value::List(Arc::unwrap_or_clone(l).into_iter().map(Val::into_property).collect::<Result<_>>()?)
+            }
+            Val::Map(m) => Value::Map(
+                Arc::unwrap_or_clone(m).into_iter().map(|(k, v)| Ok((k, v.into_property()?))).collect::<Result<_>>()?,
+            ),
+            Val::Node(_) | Val::Rel(_) | Val::Path(_) => {
                 return Err(type_err("nodes, relationships and paths cannot be stored as property values"))
             }
         })
@@ -101,11 +187,12 @@ impl Val {
                 g.relationship_value(*id)
                     .ok_or_else(|| MyGraphError::Execution(format!("relationship {id} has been deleted")))?,
             )),
-            Val::Path { nodes, rels } => {
+            Val::Path(p) => {
                 let gone = || MyGraphError::Execution("a path element has been deleted".into());
                 Value::Path(Box::new(mygraph_core::PathValue {
-                    nodes: nodes.iter().map(|n| g.node_value(*n).ok_or_else(gone)).collect::<Result<_>>()?,
-                    relationships: rels
+                    nodes: p.nodes.iter().map(|n| g.node_value(*n).ok_or_else(gone)).collect::<Result<_>>()?,
+                    relationships: p
+                        .rels
                         .iter()
                         .map(|r| g.relationship_value(*r).ok_or_else(gone))
                         .collect::<Result<_>>()?,
@@ -131,7 +218,7 @@ impl Val {
             Val::Map(_) => "MAP",
             Val::Node(_) => "NODE",
             Val::Rel(_) => "RELATIONSHIP",
-            Val::Path { .. } => "PATH",
+            Val::Path(_) => "PATH",
         }
     }
 
@@ -155,39 +242,57 @@ impl Val {
     }
 }
 
-/// Key used for grouping and DISTINCT. Values that are equal under Cypher
-/// equivalence map to the same key (integers and equal floats included).
-pub(crate) fn group_key(vals: &[&Val]) -> String {
-    fn push(v: &Val, out: &mut String) {
-        match v {
-            Val::Float(f) if f.fract() == 0.0 && f.abs() < 9.0e15 => out.push_str(&format!("N{}", *f as i64)),
-            Val::Int(i) => out.push_str(&format!("N{i}")),
-            Val::List(items) => {
-                out.push('[');
-                for i in items {
-                    push(i, out);
-                    out.push(',');
-                }
-                out.push(']');
+/// Key used for grouping and DISTINCT, as bytes. Values that are equal under
+/// Cypher equivalence have the same key (integers and equal floats included).
+pub(crate) type GroupKey = Vec<u8>;
+
+/// Appends the key of `v` to `out`. Every value starts with a tag and has a
+/// known length, so different sequences of values never share a key.
+pub(crate) fn push_key(v: &Val, out: &mut GroupKey) {
+    let mut tagged = |tag: u8, bytes: &[u8]| {
+        out.push(tag);
+        out.extend_from_slice(bytes);
+    };
+    match v {
+        Val::Null => tagged(0, &[]),
+        Val::Bool(b) => tagged(1, &[u8::from(*b)]),
+        Val::Int(i) => tagged(2, &i.to_le_bytes()),
+        Val::Float(f) if f.fract() == 0.0 && f.abs() < 9.0e15 => tagged(2, &(*f as i64).to_le_bytes()),
+        Val::Float(f) if f.is_nan() => tagged(3, &f64::NAN.to_bits().to_le_bytes()),
+        Val::Float(f) => tagged(3, &f.to_bits().to_le_bytes()),
+        Val::Str(s) => {
+            tagged(4, &s.len().to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+        Val::Bytes(b) => {
+            tagged(5, &b.len().to_le_bytes());
+            out.extend_from_slice(b);
+        }
+        Val::Node(id) => tagged(6, &id.to_le_bytes()),
+        Val::Rel(id) => tagged(7, &id.to_le_bytes()),
+        Val::Path(p) => {
+            tagged(8, &p.nodes.len().to_le_bytes());
+            p.nodes.iter().chain(&p.rels).for_each(|id| out.extend_from_slice(&id.to_le_bytes()));
+        }
+        Val::List(items) => {
+            tagged(9, &items.len().to_le_bytes());
+            items.iter().for_each(|v| push_key(v, out));
+        }
+        Val::Map(m) => {
+            tagged(10, &m.len().to_le_bytes());
+            for (k, v) in m.iter() {
+                out.extend_from_slice(&k.len().to_le_bytes());
+                out.extend_from_slice(k.as_bytes());
+                push_key(v, out);
             }
-            Val::Map(m) => {
-                out.push('{');
-                for (k, v) in m {
-                    out.push_str(&format!("{k:?}:"));
-                    push(v, out);
-                    out.push(',');
-                }
-                out.push('}');
-            }
-            other => out.push_str(&format!("{other:?}")),
         }
     }
-    let mut s = String::new();
-    for v in vals {
-        push(v, &mut s);
-        s.push('|');
-    }
-    s
+}
+
+pub(crate) fn group_key<'v>(vals: impl IntoIterator<Item = &'v Val>) -> GroupKey {
+    let mut out = GroupKey::new();
+    vals.into_iter().for_each(|v| push_key(v, &mut out));
+    out
 }
 
 /// Cypher equality: `None` means `null` (unknown).
@@ -201,7 +306,7 @@ pub(crate) fn equals(a: &Val, b: &Val) -> Option<bool> {
                 return Some(false);
             }
             let mut result = Some(true);
-            for (p, q) in x.iter().zip(y) {
+            for (p, q) in x.iter().zip(y.iter()) {
                 match equals(p, q) {
                     Some(false) => return Some(false),
                     None => result = None,
@@ -244,7 +349,7 @@ fn order_rank(v: &Val) -> u8 {
         Val::Map(_) => 0,
         Val::Node(_) => 1,
         Val::Rel(_) => 2,
-        Val::Path { .. } => 8,
+        Val::Path(_) => 8,
         Val::List(_) => 3,
         Val::Str(_) => 4,
         Val::Bool(_) => 5,
@@ -267,9 +372,9 @@ pub(crate) fn order_cmp(a: &Val, b: &Val) -> Ordering {
         (Val::Bool(x), Val::Bool(y)) => x.cmp(y),
         (Val::Bytes(x), Val::Bytes(y)) => x.cmp(y),
         (Val::Node(x), Val::Node(y)) | (Val::Rel(x), Val::Rel(y)) => x.cmp(y),
-        (Val::Path { nodes: a, rels: x }, Val::Path { nodes: b, rels: y }) => a.cmp(b).then_with(|| x.cmp(y)),
+        (Val::Path(x), Val::Path(y)) => x.nodes.cmp(&y.nodes).then_with(|| x.rels.cmp(&y.rels)),
         (Val::List(x), Val::List(y)) => {
-            for (p, q) in x.iter().zip(y) {
+            for (p, q) in x.iter().zip(y.iter()) {
                 let c = order_cmp(p, q);
                 if c != Ordering::Equal {
                     return c;
@@ -278,7 +383,7 @@ pub(crate) fn order_cmp(a: &Val, b: &Val) -> Ordering {
             x.len().cmp(&y.len())
         }
         (Val::Map(x), Val::Map(y)) => {
-            for ((ka, va), (kb, vb)) in x.iter().zip(y) {
+            for ((ka, va), (kb, vb)) in x.iter().zip(y.iter()) {
                 let c = ka.cmp(kb).then_with(|| order_cmp(va, vb));
                 if c != Ordering::Equal {
                     return c;
@@ -305,22 +410,22 @@ fn from_truth(t: Option<bool>) -> Val {
 pub(crate) fn arithmetic(op: BinaryOp, l: Val, r: Val) -> Result<Val> {
     use Val::*;
     let overflow = || MyGraphError::Execution("integer overflow".into());
-    if let (List(mut a), b) = (l.clone(), r.clone()) {
-        if op == BinaryOp::Add {
+    let (l, r) = match (op, l, r) {
+        (BinaryOp::Add, List(a), b) => {
+            let mut a = Arc::unwrap_or_clone(a);
             match b {
-                List(b) => a.extend(b),
+                List(b) => a.extend(b.iter().cloned()),
                 other => a.push(other),
             }
-            return Ok(List(a));
+            return Ok(Val::list(a));
         }
-    }
-    if let (a, List(b)) = (&l, &r) {
-        if op == BinaryOp::Add {
-            let mut out = vec![a.clone()];
+        (BinaryOp::Add, a, List(b)) => {
+            let mut out = vec![a];
             out.extend(b.iter().cloned());
-            return Ok(List(out));
+            return Ok(Val::list(out));
         }
-    }
+        (_, l, r) => (l, r),
+    };
     if matches!(l, Null) || matches!(r, Null) {
         return Ok(Null);
     }
@@ -472,9 +577,9 @@ impl Env<'_> {
                 .get(name)
                 .cloned()
                 .ok_or_else(|| MyGraphError::Semantic(format!("variable `{name}` is not defined"))),
-            Expr::List(items) => Ok(Val::List(items.iter().map(|i| self.eval(i, row)).collect::<Result<_>>()?)),
+            Expr::List(items) => Ok(Val::list(items.iter().map(|i| self.eval(i, row)).collect::<Result<_>>()?)),
             Expr::Map(entries) => {
-                Ok(Val::Map(entries.iter().map(|(k, v)| Ok((k.clone(), self.eval(v, row)?))).collect::<Result<_>>()?))
+                Ok(Val::map(entries.iter().map(|(k, v)| Ok((k.clone(), self.eval(v, row)?))).collect::<Result<_>>()?))
             }
             Expr::FunctionCall { name, args, .. } => {
                 if is_aggregate_function(name) {
@@ -576,7 +681,7 @@ impl Env<'_> {
                 Val::Null => Val::Null,
                 Val::List(items) => {
                     let mut result = Some(false);
-                    for item in &items {
+                    for item in items.iter() {
                         match equals(&a, item) {
                             Some(true) => return Ok(Val::Bool(true)),
                             None => result = None,
