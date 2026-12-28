@@ -4,8 +4,12 @@
 //! into an on-disk database, then traversed and modified.
 //!
 //! ```text
-//! cargo run --release -p mygraph --example tree_volume -- [--levels N] [--fanout N] [--dir PATH]
+//! cargo run --release -p mygraph --example tree_volume -- [--levels N] [--fanout N] [--dir PATH] [--collect]
 //! ```
+//!
+//! `--collect` loads the relationships like the benchmark report does: one
+//! list with every end node of the batch, indexed by each row.
+//! Queries run once cold and then five times; the time shown is the median.
 //!
 //! Prints the resident memory (RSS, from `ps`) as the load progresses. For the
 //! peak, run it under `/usr/bin/time -l` (macOS) or `/usr/bin/time -v` (Linux).
@@ -51,6 +55,7 @@ fn main() -> mygraph::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let levels: u32 = arg(&args, "--levels").unwrap_or(4);
     let fanout: u64 = arg(&args, "--fanout").unwrap_or(32);
+    let collect = args.iter().any(|a| a == "--collect");
     let tmp = tempfile::tempdir()?;
     let dir: PathBuf = arg(&args, "--dir").unwrap_or_else(|| tmp.path().to_path_buf());
 
@@ -105,13 +110,29 @@ fn main() -> mygraph::Result<()> {
     next_report = 100_000;
     for lo in (1..total).step_by(BATCH) {
         let hi = (lo + BATCH as u64).min(total);
-        let rows = (lo..hi)
-            .map(|i| map(vec![("p", Value::Integer(((i - 1) / fanout) as i64)), ("c", Value::Integer(i as i64))]))
-            .collect();
-        db.execute(
-            "UNWIND $rows AS e MATCH (p:Node {id: e.p}), (c:Node {id: e.c}) CREATE (p)-[:CHILD]->(c)",
-            params(vec![("rows", Value::List(rows))]),
-        )?;
+        let parent = |i: u64| (i - 1) / fanout;
+        if collect {
+            // node ids are given in creation order, so they equal `n.id` here
+            let mut ids: Vec<u64> = (lo..hi).flat_map(|i| [parent(i), i]).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            let at = |id: u64| Value::Integer(ids.binary_search(&id).expect("listed") as i64);
+            let rows = (lo..hi).map(|i| map(vec![("s", at(parent(i))), ("d", at(i))])).collect();
+            let list = ids.iter().map(|&i| Value::Integer(i as i64)).collect();
+            db.execute(
+                "MATCH (n) WHERE id(n) IN $ids WITH n ORDER BY id(n) WITH collect(n) AS ns \
+                 UNWIND $rows AS r WITH ns[r.s] AS a, ns[r.d] AS c CREATE (a)-[:CHILD]->(c)",
+                params(vec![("ids", Value::List(list)), ("rows", Value::List(rows))]),
+            )?;
+        } else {
+            let rows = (lo..hi)
+                .map(|i| map(vec![("p", Value::Integer(parent(i) as i64)), ("c", Value::Integer(i as i64))]))
+                .collect();
+            db.execute(
+                "UNWIND $rows AS e MATCH (p:Node {id: e.p}), (c:Node {id: e.c}) CREATE (p)-[:CHILD]->(c)",
+                params(vec![("rows", Value::List(rows))]),
+            )?;
+        }
         if hi >= next_report {
             println!("  rels  {hi:>9}: rss {:>6.0} MB, disk {:>5.0} MB", rss_mb(), dir_size_mb(&dir));
             next_report += 100_000;
@@ -125,15 +146,26 @@ fn main() -> mygraph::Result<()> {
     );
 
     let q = |name: &str, query: &str| -> mygraph::Result<()> {
-        let t = Instant::now();
-        let r = db.execute(query, Params::new())?;
+        let mut times = Vec::new();
+        let mut r = db.execute(query, Params::new())?;
+        for _ in 0..5 {
+            let t = Instant::now();
+            r = db.execute(query, Params::new())?;
+            times.push(t.elapsed());
+        }
+        times.sort_unstable();
         let first = r.rows.first().and_then(|row| row.first()).cloned();
-        println!("{name:<28} {:>9.1} ms  rows {:>8}  first {first:?}", t.elapsed().as_secs_f64() * 1e3, r.len());
+        println!("{name:<28} {:>9.1} ms  rows {:>8}  first {first:?}", times[2].as_secs_f64() * 1e3, r.len());
         Ok(())
     };
     let depth = levels;
     q("T1 full traversal", &format!("MATCH (:Node {{id: 0}})-[:CHILD*1..{depth}]->(d) RETURN count(d)"))?;
     q("T2 level-1 subtree", &format!("MATCH (:Node {{id: 1}})-[:CHILD*1..{}]->(d) RETURN count(d)", depth - 1))?;
+    let levels_of = |root: u64, depth: u32| {
+        format!("MATCH (:Node {{id: {root}}})-[:CHILD*1..{depth}]->(n) RETURN n.level AS level, count(n) AS n ORDER BY level")
+    };
+    q("T1 by level", &levels_of(0, depth))?;
+    q("T2 by level", &levels_of(1, depth - 1))?;
     q("T3 leaf to root", &format!("MATCH (:Node {{id: {}}})<-[:CHILD*1..{depth}]-(a) RETURN count(a)", total - 1))?;
     q("T4 grandchildren", "MATCH (:Node {id: 0})-[:CHILD]->()-[:CHILD]->(g) RETURN count(g)")?;
     q("T5 count per level", "MATCH (n:Node) RETURN n.level AS level, count(n) AS n ORDER BY level")?;
