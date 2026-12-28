@@ -656,8 +656,8 @@ impl Executor<'_> {
             if detach {
                 for n in &nodes {
                     if let Some(node) = env.graph.node(*n) {
-                        rels.extend(node.outgoing().iter().map(|a| a.rel));
-                        rels.extend(node.incoming().iter().map(|a| a.rel));
+                        rels.extend(node.outgoing().iter().map(|a| a.rel()));
+                        rels.extend(node.incoming().iter().map(|a| a.rel()));
                     }
                 }
             }

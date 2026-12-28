@@ -8,10 +8,12 @@ use std::cmp::Ordering;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::Arc;
 
 use crate::error::{MyGraphError, Result};
 use crate::path_cache::{CachedPaths, PathCache, PathKey, SharedPathCache};
 use crate::props::{KeyInterner, Properties};
+use crate::slots::{IdBits, Slots};
 use crate::strategy::{StrategyState, Tier, Tuning};
 use crate::value::{NodeValue, PropertyMap, RelationshipValue, Value, MAX_VALUE_NESTING};
 
@@ -79,11 +81,13 @@ impl Interner {
     }
 }
 
+/// The largest id of a node or relationship: adjacency lists store 48 bits.
+pub const MAX_ID: u64 = (1 << 48) - 1;
+
 #[derive(Debug, Clone)]
 pub struct Node {
-    pub id: NodeId,
-    pub schema_id: SchemaId,
-    pub labels: Vec<LabelId>,
+    /// Shared by all the nodes with the same labels.
+    pub labels: Arc<[LabelId]>,
     pub properties: Properties,
     pub created_at: u64,
     pub updated_at: u64,
@@ -93,13 +97,52 @@ pub struct Node {
 
 /// One entry of a node's adjacency list. It repeats the relationship's type
 /// and the node at its other end, so traversals can filter by type and move
-/// to the neighbour without looking the relationship up.
+/// to the neighbour without looking the relationship up. Packed in 16 bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Adjacent {
-    pub rel: RelId,
-    /// The node at the other end (the node itself for a self-loop).
-    pub other: NodeId,
+    rel: PackedPair,
     pub rel_type: RelTypeId,
+}
+
+impl Adjacent {
+    pub fn new(rel: RelId, other: NodeId, rel_type: RelTypeId) -> Self {
+        Adjacent { rel: PackedPair::new(rel, other), rel_type }
+    }
+
+    #[inline]
+    pub fn rel(&self) -> RelId {
+        self.rel.first()
+    }
+
+    /// The node at the other end (the node itself for a self-loop).
+    #[inline]
+    pub fn other(&self) -> NodeId {
+        self.rel.second()
+    }
+}
+
+/// Two ids of 48 bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PackedPair {
+    low: [u32; 2],
+    high: [u16; 2],
+}
+
+impl PackedPair {
+    fn new(a: u64, b: u64) -> Self {
+        debug_assert!(a <= MAX_ID && b <= MAX_ID);
+        PackedPair { low: [a as u32, b as u32], high: [(a >> 32) as u16, (b >> 32) as u16] }
+    }
+
+    #[inline]
+    fn first(&self) -> u64 {
+        u64::from(self.high[0]) << 32 | u64::from(self.low[0])
+    }
+
+    #[inline]
+    fn second(&self) -> u64 {
+        u64::from(self.high[1]) << 32 | u64::from(self.low[1])
+    }
 }
 
 impl Node {
@@ -120,12 +163,19 @@ impl Node {
 
 #[derive(Debug, Clone)]
 pub struct Relationship {
-    pub id: RelId,
-    pub schema_id: SchemaId,
-    pub start_node: NodeId,
-    pub end_node: NodeId,
+    ends: PackedPair,
     pub rel_type: RelTypeId,
     pub properties: Properties,
+}
+
+impl Relationship {
+    pub fn start_node(&self) -> NodeId {
+        self.ends.first()
+    }
+
+    pub fn end_node(&self) -> NodeId {
+        self.ends.second()
+    }
 }
 
 /// An atomic, invertible graph mutation. Names (not interned ids) are used so
@@ -457,14 +507,16 @@ pub struct IndexInfo {
 #[derive(Debug, Clone)]
 pub struct Graph {
     schema_id: SchemaId,
-    nodes: IdMap<NodeId, Node>,
-    relationships: IdMap<RelId, Relationship>,
+    nodes: Slots<Node>,
+    relationships: Slots<Relationship>,
     labels: Interner,
     rel_types: Interner,
     prop_keys: KeyInterner,
-    label_index: HashMap<LabelId, BTreeSet<NodeId>>,
+    /// One list for each combination of labels in use, shared by its nodes.
+    label_sets: HashSet<Arc<[LabelId]>>,
+    label_index: HashMap<LabelId, IdBits>,
     /// Relationship ids by type (automatic, like the label index).
-    rel_type_index: HashMap<RelTypeId, BTreeSet<RelId>>,
+    rel_type_index: HashMap<RelTypeId, IdBits>,
     /// Property indexes, grouped by label so node changes find theirs quickly.
     prop_index: HashMap<LabelId, BTreeMap<String, PropIndex>>,
     /// Constraints by name.
@@ -486,9 +538,28 @@ fn rel_not_found(id: RelId) -> MyGraphError {
 /// end: undoing a load and deleting a whole node both remove the newest first,
 /// which makes each removal constant time however many relationships there are.
 fn remove_adjacent(list: &mut Vec<Adjacent>, rel: RelId) {
-    if let Some(i) = list.iter().rposition(|a| a.rel == rel) {
+    if let Some(i) = list.iter().rposition(|a| a.rel() == rel) {
         list.remove(i);
+        if list.capacity() > 8 && list.capacity() / 2 > list.len() {
+            list.shrink_to(list.len() + list.len() / 4);
+        }
     }
+}
+
+/// Adds to an adjacency list. Most are short, and there are two per node, so
+/// they grow by a quarter instead of doubling.
+fn push_adjacent(list: &mut Vec<Adjacent>, a: Adjacent) {
+    if list.len() == list.capacity() {
+        list.reserve_exact((list.len() / 4).max(1));
+    }
+    list.push(a);
+}
+
+fn check_id(id: u64) -> Result<()> {
+    if id > MAX_ID {
+        return Err(MyGraphError::Execution(format!("id {id} is too large")));
+    }
+    Ok(())
 }
 
 fn check_storable(key: &str, value: &Value) -> Result<()> {
@@ -531,11 +602,12 @@ impl Graph {
     pub fn new(schema_id: SchemaId) -> Self {
         Graph {
             schema_id,
-            nodes: IdMap::default(),
-            relationships: IdMap::default(),
+            nodes: Slots::default(),
+            relationships: Slots::default(),
             labels: Interner::default(),
             rel_types: Interner::default(),
             prop_keys: KeyInterner::default(),
+            label_sets: HashSet::new(),
             label_index: HashMap::new(),
             rel_type_index: HashMap::new(),
             prop_index: HashMap::new(),
@@ -588,33 +660,27 @@ impl Graph {
     }
 
     pub fn node(&self, id: NodeId) -> Option<&Node> {
-        self.nodes.get(&id)
+        self.nodes.get(id)
     }
 
     pub fn relationship(&self, id: RelId) -> Option<&Relationship> {
-        self.relationships.get(&id)
+        self.relationships.get(id)
     }
 
-    /// Every node, in id order. Sorts, so O(n log n): for scans and snapshots.
-    pub fn nodes(&self) -> impl Iterator<Item = &Node> + '_ {
-        let mut all: Vec<&Node> = self.nodes.values().collect();
-        all.sort_unstable_by_key(|n| n.id);
-        all.into_iter()
+    /// Every node with its id, in id order.
+    pub fn nodes(&self) -> impl Iterator<Item = (NodeId, &Node)> + '_ {
+        self.nodes.iter()
     }
 
-    /// The id of every node, in ascending order, without visiting the nodes.
+    /// The id of every node, in ascending order.
     pub fn node_ids(&self) -> Vec<NodeId> {
-        let mut ids: Vec<NodeId> = self.nodes.keys().copied().collect();
-        ids.sort_unstable();
-        ids
+        self.nodes.iter().map(|(id, _)| id).collect()
     }
 
-    /// Every relationship, in id order. Sorts, so O(n log n): for scans and
-    /// snapshots (replaying them in id order rebuilds the same adjacency).
-    pub fn relationships(&self) -> impl Iterator<Item = &Relationship> + '_ {
-        let mut all: Vec<&Relationship> = self.relationships.values().collect();
-        all.sort_unstable_by_key(|r| r.id);
-        all.into_iter()
+    /// Every relationship with its id, in id order (replaying them in this
+    /// order rebuilds the same adjacency).
+    pub fn relationships(&self) -> impl Iterator<Item = (RelId, &Relationship)> + '_ {
+        self.relationships.iter()
     }
 
     pub fn node_count(&self) -> usize {
@@ -646,23 +712,23 @@ impl Graph {
         self.labels
             .get(label)
             .and_then(|l| self.label_index.get(&l))
-            .map(|set| set.iter().copied().collect())
+            .map(|set| set.iter().collect())
             .unwrap_or_default()
     }
 
     /// Number of nodes carrying `label`.
     pub fn label_count(&self, label: &str) -> usize {
-        self.labels.get(label).and_then(|l| self.label_index.get(&l)).map_or(0, BTreeSet::len)
+        self.labels.get(label).and_then(|l| self.label_index.get(&l)).map_or(0, IdBits::len)
     }
 
     /// Ids of the relationships of type `rel_type`, in ascending order.
     pub fn relationship_ids_with_type(&self, rel_type: &str) -> impl Iterator<Item = RelId> + '_ {
-        self.rel_types.get(rel_type).and_then(|t| self.rel_type_index.get(&t)).into_iter().flatten().copied()
+        self.rel_types.get(rel_type).and_then(|t| self.rel_type_index.get(&t)).into_iter().flat_map(IdBits::iter)
     }
 
     /// Number of relationships of type `rel_type`.
     pub fn rel_type_count(&self, rel_type: &str) -> usize {
-        self.rel_types.get(rel_type).and_then(|t| self.rel_type_index.get(&t)).map_or(0, BTreeSet::len)
+        self.rel_types.get(rel_type).and_then(|t| self.rel_type_index.get(&t)).map_or(0, IdBits::len)
     }
 
     pub fn has_index(&self, label: &str, key: &str) -> bool {
@@ -823,7 +889,7 @@ impl Graph {
             if !seen.insert(id) {
                 continue;
             }
-            let Some(node) = self.nodes.get(&id) else { continue };
+            let Some(node) = self.nodes.get(id) else { continue };
             for c in self.constraints.values() {
                 let Some(lid) = self.labels.get(&c.label) else { continue };
                 if node.labels.contains(&lid) {
@@ -870,9 +936,26 @@ impl Graph {
         }
     }
 
+    /// The shared list of `labels`.
+    fn label_set(&mut self, labels: &[LabelId]) -> Arc<[LabelId]> {
+        if let Some(set) = self.label_sets.get(labels) {
+            return Arc::clone(set);
+        }
+        let set: Arc<[LabelId]> = labels.into();
+        self.label_sets.insert(Arc::clone(&set));
+        set
+    }
+
+    fn set_labels(&mut self, id: NodeId, labels: &[LabelId]) {
+        let labels = self.label_set(labels);
+        if let Some(node) = self.nodes.get_mut(id) {
+            node.labels = labels;
+        }
+    }
+
     fn index_node(&mut self, label: LabelId, id: NodeId) {
         let Some(indexes) = self.prop_index.get_mut(&label) else { return };
-        let Some(node) = self.nodes.get(&id) else { return };
+        let Some(node) = self.nodes.get(id) else { return };
         for (key, idx) in indexes.iter_mut() {
             if let Some(v) = node.properties.get(key) {
                 idx.insert(v, id);
@@ -898,7 +981,7 @@ impl Graph {
     }
 
     pub fn node_value(&self, id: NodeId) -> Option<NodeValue> {
-        self.nodes.get(&id).map(|n| NodeValue {
+        self.nodes.get(id).map(|n| NodeValue {
             id,
             labels: self.node_label_names(n),
             properties: n.properties.to_map(),
@@ -906,10 +989,10 @@ impl Graph {
     }
 
     pub fn relationship_value(&self, id: RelId) -> Option<RelationshipValue> {
-        self.relationships.get(&id).map(|r| RelationshipValue {
+        self.relationships.get(id).map(|r| RelationshipValue {
             id,
-            start_node: r.start_node,
-            end_node: r.end_node,
+            start_node: r.start_node(),
+            end_node: r.end_node(),
             rel_type: self.rel_types.name(r.rel_type).to_string(),
             properties: r.properties.to_map(),
         })
@@ -919,7 +1002,8 @@ impl Graph {
     pub fn apply(&mut self, change: &Change) -> Result<Option<Change>> {
         match change {
             Change::CreateNode { id, labels, properties, created_at, updated_at } => {
-                if self.nodes.contains_key(id) {
+                check_id(*id)?;
+                if self.nodes.contains(*id) {
                     return Err(MyGraphError::AlreadyExists(format!("node {id}")));
                 }
                 let properties = Properties::from_map(clean_properties(properties)?, &mut self.prop_keys);
@@ -931,12 +1015,11 @@ impl Graph {
                         self.label_index.entry(lid).or_default().insert(*id);
                     }
                 }
+                let label_ids = self.label_set(&label_ids);
                 self.nodes.insert(
                     *id,
                     Node {
-                        id: *id,
-                        schema_id: self.schema_id,
-                        labels: label_ids,
+                        labels: Arc::clone(&label_ids),
                         properties,
                         created_at: *created_at,
                         updated_at: *updated_at,
@@ -944,22 +1027,22 @@ impl Graph {
                         incoming: Vec::new(),
                     },
                 );
-                for l in self.nodes[id].labels.clone() {
-                    self.index_node(l, *id);
+                for l in label_ids.iter() {
+                    self.index_node(*l, *id);
                 }
                 Ok(Some(Change::DeleteNode { id: *id }))
             }
             Change::DeleteNode { id } => {
-                let node = self.nodes.get(id).ok_or_else(|| node_not_found(*id))?;
+                let node = self.nodes.get(*id).ok_or_else(|| node_not_found(*id))?;
                 if node.degree() > 0 {
                     return Err(MyGraphError::Execution(format!(
                         "cannot delete node {id} because it still has relationships; use DETACH DELETE"
                     )));
                 }
-                let node = self.nodes.remove(id).expect("checked above");
-                for l in &node.labels {
+                let node = self.nodes.remove(*id).expect("checked above");
+                for l in node.labels.iter() {
                     if let Some(set) = self.label_index.get_mut(l) {
-                        set.remove(id);
+                        set.remove(*id);
                     }
                     self.unindex_node(*l, *id, &node.properties);
                 }
@@ -972,64 +1055,56 @@ impl Graph {
                 }))
             }
             Change::CreateRelationship { id, start, end, rel_type, properties } => {
-                if self.relationships.contains_key(id) {
+                check_id(*id)?;
+                if self.relationships.contains(*id) {
                     return Err(MyGraphError::AlreadyExists(format!("relationship {id}")));
                 }
-                if !self.nodes.contains_key(start) {
+                if !self.nodes.contains(*start) {
                     return Err(node_not_found(*start));
                 }
-                if !self.nodes.contains_key(end) {
+                if !self.nodes.contains(*end) {
                     return Err(node_not_found(*end));
                 }
                 let properties = Properties::from_map(clean_properties(properties)?, &mut self.prop_keys);
                 let type_id = self.rel_types.intern(rel_type);
-                let adj = |other| Adjacent { rel: *id, other, rel_type: type_id };
-                self.nodes.get_mut(start).expect("checked").outgoing.push(adj(*end));
-                self.nodes.get_mut(end).expect("checked").incoming.push(adj(*start));
+                let adj = |other| Adjacent::new(*id, other, type_id);
+                push_adjacent(&mut self.nodes.get_mut(*start).expect("checked").outgoing, adj(*end));
+                push_adjacent(&mut self.nodes.get_mut(*end).expect("checked").incoming, adj(*start));
                 self.rel_type_index.entry(type_id).or_default().insert(*id);
                 self.path_cache().relationship_created(type_id);
-                self.relationships.insert(
-                    *id,
-                    Relationship {
-                        id: *id,
-                        schema_id: self.schema_id,
-                        start_node: *start,
-                        end_node: *end,
-                        rel_type: type_id,
-                        properties,
-                    },
-                );
+                self.relationships
+                    .insert(*id, Relationship { ends: PackedPair::new(*start, *end), rel_type: type_id, properties });
                 Ok(Some(Change::DeleteRelationship { id: *id }))
             }
             Change::DeleteRelationship { id } => {
-                let rel = self.relationships.remove(id).ok_or_else(|| rel_not_found(*id))?;
-                if let Some(n) = self.nodes.get_mut(&rel.start_node) {
+                let rel = self.relationships.remove(*id).ok_or_else(|| rel_not_found(*id))?;
+                if let Some(n) = self.nodes.get_mut(rel.start_node()) {
                     remove_adjacent(&mut n.outgoing, *id);
                 }
-                if let Some(n) = self.nodes.get_mut(&rel.end_node) {
+                if let Some(n) = self.nodes.get_mut(rel.end_node()) {
                     remove_adjacent(&mut n.incoming, *id);
                 }
                 if let Some(set) = self.rel_type_index.get_mut(&rel.rel_type) {
-                    set.remove(id);
+                    set.remove(*id);
                 }
                 self.path_cache().relationship_deleted(*id);
                 Ok(Some(Change::CreateRelationship {
                     id: *id,
-                    start: rel.start_node,
-                    end: rel.end_node,
+                    start: rel.start_node(),
+                    end: rel.end_node(),
                     rel_type: self.rel_types.name(rel.rel_type).to_string(),
                     properties: rel.properties.into_map(),
                 }))
             }
             Change::SetNodeProperty { id, key, value, ts } => {
                 let value = normalize_value(key, value)?;
-                let node = self.nodes.get_mut(id).ok_or_else(|| node_not_found(*id))?;
+                let node = self.nodes.get_mut(*id).ok_or_else(|| node_not_found(*id))?;
                 let old = match &value {
                     Some(v) => node.properties.insert(key, v.clone(), &mut self.prop_keys),
-                    None => node.properties.remove(key),
+                    None => node.properties.remove(key, &mut self.prop_keys),
                 };
                 let old_ts = std::mem::replace(&mut node.updated_at, *ts);
-                for l in &node.labels {
+                for l in node.labels.iter() {
                     if let Some(idx) = self.prop_index.get_mut(l).and_then(|m| m.get_mut(key)) {
                         if let Some(o) = &old {
                             idx.remove(o, *id);
@@ -1043,41 +1118,43 @@ impl Graph {
             }
             Change::SetRelationshipProperty { id, key, value } => {
                 let value = normalize_value(key, value)?;
-                let rel = self.relationships.get_mut(id).ok_or_else(|| rel_not_found(*id))?;
+                let rel = self.relationships.get_mut(*id).ok_or_else(|| rel_not_found(*id))?;
                 let old = match &value {
                     Some(v) => rel.properties.insert(key, v.clone(), &mut self.prop_keys),
-                    None => rel.properties.remove(key),
+                    None => rel.properties.remove(key, &mut self.prop_keys),
                 };
                 let rel_type = rel.rel_type;
                 self.path_cache.get_mut().relationship_property_set(*id, rel_type, key, old.as_ref(), value.as_ref());
                 Ok(Some(Change::SetRelationshipProperty { id: *id, key: key.clone(), value: old }))
             }
             Change::AddLabel { id, label, ts } => {
-                let node = self.nodes.get_mut(id).ok_or_else(|| node_not_found(*id))?;
+                let node = self.nodes.get_mut(*id).ok_or_else(|| node_not_found(*id))?;
                 let lid = self.labels.intern(label);
                 if node.labels.contains(&lid) {
                     return Ok(None);
                 }
-                node.labels.push(lid);
+                let labels: Vec<LabelId> = node.labels.iter().copied().chain([lid]).collect();
                 let old_ts = std::mem::replace(&mut node.updated_at, *ts);
+                self.set_labels(*id, &labels);
                 self.label_index.entry(lid).or_default().insert(*id);
                 self.index_node(lid, *id);
                 Ok(Some(Change::RemoveLabel { id: *id, label: label.clone(), ts: old_ts }))
             }
             Change::RemoveLabel { id, label, ts } => {
-                let node = self.nodes.get_mut(id).ok_or_else(|| node_not_found(*id))?;
+                let node = self.nodes.get_mut(*id).ok_or_else(|| node_not_found(*id))?;
                 let Some(lid) = self.labels.get(label) else { return Ok(None) };
                 if !node.labels.contains(&lid) {
                     return Ok(None);
                 }
-                node.labels.retain(|l| *l != lid);
+                let labels: Vec<LabelId> = node.labels.iter().copied().filter(|l| *l != lid).collect();
                 let old_ts = std::mem::replace(&mut node.updated_at, *ts);
+                self.set_labels(*id, &labels);
                 if let Some(set) = self.label_index.get_mut(&lid) {
-                    set.remove(id);
+                    set.remove(*id);
                 }
-                let props = std::mem::take(&mut self.nodes.get_mut(id).expect("checked").properties);
+                let props = std::mem::take(&mut self.nodes.get_mut(*id).expect("checked").properties);
                 self.unindex_node(lid, *id, &props);
-                self.nodes.get_mut(id).expect("checked").properties = props;
+                self.nodes.get_mut(*id).expect("checked").properties = props;
                 Ok(Some(Change::AddLabel { id: *id, label: label.clone(), ts: old_ts }))
             }
             Change::CreateIndex { name, label, key } => {
@@ -1089,9 +1166,9 @@ impl Graph {
                 }
                 let lid = self.labels.intern(label);
                 let mut idx = PropIndex { name: name.clone(), entries: BTreeMap::new() };
-                for nid in self.label_index.get(&lid).into_iter().flatten() {
+                for nid in self.label_index.get(&lid).into_iter().flat_map(IdBits::iter) {
                     if let Some(v) = self.nodes.get(nid).and_then(|n| n.properties.get(key)) {
-                        idx.insert(v, *nid);
+                        idx.insert(v, nid);
                     }
                 }
                 self.prop_index.entry(lid).or_default().insert(key.clone(), idx);
@@ -1131,9 +1208,9 @@ impl Graph {
                     owns_index: *owns_index,
                 };
                 if let Some(lid) = self.labels.get(label) {
-                    for nid in self.label_index.get(&lid).into_iter().flatten() {
+                    for nid in self.label_index.get(&lid).into_iter().flat_map(IdBits::iter) {
                         let value = self.nodes.get(nid).and_then(|n| n.properties.get(key));
-                        self.check_node(&info, lid, *nid, value)?;
+                        self.check_node(&info, lid, nid, value)?;
                     }
                 }
                 self.constraints.insert(name.clone(), info);
@@ -1184,9 +1261,9 @@ mod tests {
             properties: PropertyMap::new(),
         };
         undo.push(g.apply(&rel).unwrap().unwrap());
-        let adj = Adjacent { rel: 7, other: 2, rel_type: g.rel_type_id("KNOWS").unwrap() };
-        assert_eq!(g.node(1).unwrap().outgoing(), &[adj]);
-        assert_eq!(g.node(2).unwrap().incoming(), &[Adjacent { other: 1, ..adj }]);
+        let adj = |other| Adjacent::new(7, other, g.rel_type_id("KNOWS").unwrap());
+        assert_eq!(g.node(1).unwrap().outgoing(), &[adj(2)]);
+        assert_eq!(g.node(2).unwrap().incoming(), &[adj(1)]);
         assert_eq!(g.relationship_ids_with_type("KNOWS").collect::<Vec<_>>(), vec![7]);
         assert_eq!(g.rel_type_count("KNOWS"), 1);
         assert_eq!(g.node_ids_with_label("User"), vec![1, 2]);
@@ -1199,6 +1276,18 @@ mod tests {
         assert_eq!(g.relationship_count(), 0);
         assert!(g.node_ids_with_label("User").is_empty());
         assert_eq!(g.rel_type_count("KNOWS"), 0);
+    }
+
+    #[test]
+    fn stored_elements_are_compact_and_ids_have_a_limit() {
+        assert_eq!(std::mem::size_of::<Adjacent>(), 16);
+        assert_eq!(std::mem::size_of::<Option<Relationship>>(), 32);
+        assert_eq!(std::mem::size_of::<Option<Node>>(), 88);
+        let a = Adjacent::new(MAX_ID, MAX_ID - (1 << 40), 3);
+        assert_eq!((a.rel(), a.other(), a.rel_type), (MAX_ID, MAX_ID - (1 << 40), 3));
+        let mut g = Graph::new(0);
+        assert!(g.apply(&create_node(MAX_ID + 1, "User")).is_err());
+        assert_eq!((g.node_count(), g.label_count("User")), (0, 0));
     }
 
     #[test]

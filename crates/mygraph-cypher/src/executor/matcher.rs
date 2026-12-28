@@ -146,7 +146,7 @@ fn adjacent(env: &Env<'_>, p: &PathPattern, row: &Row) -> Result<Option<bool>> {
     let g = env.graph;
     let find = |np: &NodePattern| match np.variable.as_ref().map(|v| row.get(v)) {
         None => Some(None),
-        Some(Some(Val::Node(id))) => Some(g.node(*id)),
+        Some(Some(Val::Node(id))) => Some(g.node(*id).map(|n| (*id, n))),
         Some(_) => None,
     };
     // null, a deleted node or another type: left to the matcher
@@ -157,14 +157,14 @@ fn adjacent(env: &Env<'_>, p: &PathPattern, row: &Row) -> Result<Option<bool>> {
         _ => return Ok(None),
     };
     let has_labels = |n: &Node, np: &NodePattern| np.labels.iter().all(|l| g.node_has_label(n, l));
-    if from.is_some_and(|n| !has_labels(n, &p.start)) || to.is_some_and(|n| !has_labels(n, end)) {
+    if from.is_some_and(|(_, n)| !has_labels(n, &p.start)) || to.is_some_and(|(_, n)| !has_labels(n, end)) {
         return Ok(Some(false));
     }
     // look from the bound node with fewer relationships
     let (near, far, far_pattern, direction) = match (from, to) {
-        (Some(a), Some(b)) if b.degree() < a.degree() => (b, Some(a), &p.start, flip(rel.direction)),
-        (Some(a), b) => (a, b, end, rel.direction),
-        (None, Some(b)) => (b, None, &p.start, flip(rel.direction)),
+        (Some((id, a)), Some((_, b))) if b.degree() < a.degree() => (b, Some(id), &p.start, flip(rel.direction)),
+        (Some((_, a)), b) => (a, b.map(|(id, _)| id), end, rel.direction),
+        (None, Some((_, b))) => (b, None, &p.start, flip(rel.direction)),
         (None, None) => return Ok(None),
     };
     let mut types = [None; MAX_TYPES];
@@ -174,8 +174,8 @@ fn adjacent(env: &Env<'_>, p: &PathPattern, row: &Row) -> Result<Option<bool>> {
     let matches = |a: &Adjacent| {
         (rel.types.is_empty() || types.contains(&Some(a.rel_type)))
             && match far {
-                Some(n) => a.other == n.id,
-                None => far_pattern.labels.is_empty() || g.node(a.other).is_some_and(|n| has_labels(n, far_pattern)),
+                Some(id) => a.other() == id,
+                None => far_pattern.labels.is_empty() || g.node(a.other()).is_some_and(|n| has_labels(n, far_pattern)),
             }
     };
     env.meter.work(1 + near.degree())?;
@@ -452,7 +452,11 @@ fn node_at(p: &PathPattern, i: usize) -> &NodePattern {
 fn split_at_shared(patterns: Vec<(usize, PathPattern)>) -> Vec<(usize, PathPattern)> {
     // each piece makes the search recurse deeper
     const MAX_STEPS: usize = 100;
-    if patterns.len() < 2 || patterns.iter().map(|(_, p)| p.steps.len()).sum::<usize>() > MAX_STEPS {
+    let can_split = |(_, p): &(usize, PathPattern)| p.steps.len() > 1 && p.name.is_none() && p.shortest.is_none();
+    if patterns.len() < 2
+        || !patterns.iter().any(can_split)
+        || patterns.iter().map(|(_, p)| p.steps.len()).sum::<usize>() > MAX_STEPS
+    {
         return patterns;
     }
     let shared = |v: &Name, path: usize| {
@@ -1127,9 +1131,9 @@ impl<'e, 'g> Matcher<'e, 'g> {
         let mut out = Vec::new();
         for r in rels.into_iter().filter_map(|id| g.relationship(id)) {
             match rp.direction {
-                Direction::Outgoing => out.push(r.start_node),
-                Direction::Incoming => out.push(r.end_node),
-                Direction::Both => out.extend([r.start_node, r.end_node]),
+                Direction::Outgoing => out.push(r.start_node()),
+                Direction::Incoming => out.push(r.end_node()),
+                Direction::Both => out.extend([r.start_node(), r.end_node()]),
             }
         }
         out.sort_unstable();
@@ -1475,7 +1479,7 @@ impl<'e, 'g> Matcher<'e, 'g> {
                         let Val::Rel(r) = *item else { return Err(type_err("a path relationship is not bound")) };
                         let rel = g.relationship(r).ok_or_else(|| type_err("a path relationship has been deleted"))?;
                         let cur = *nodes.last().expect("starts with a node");
-                        nodes.push(if rel.start_node == cur { rel.end_node } else { rel.start_node });
+                        nodes.push(if rel.start_node() == cur { rel.end_node() } else { rel.start_node() });
                         rels.push(r);
                     }
                 }
@@ -1620,19 +1624,19 @@ impl<'a> StepCtx<'a> {
         };
         self.meter.spend(near.degree());
         let ok = |a: &&Adjacent| {
-            a.other == far
+            a.other() == far
                 && (self.types.is_empty() || self.types.contains(&a.rel_type))
-                && !used.contains(&a.rel)
+                && !used.contains(&a.rel())
                 && self
                     .rel_props
                     .as_ref()
-                    .is_none_or(|m| g.relationship(a.rel).is_some_and(|r| props_equal(m, &r.properties)))
+                    .is_none_or(|m| g.relationship(a.rel()).is_some_and(|r| props_equal(m, &r.properties)))
         };
         let dir = self.rel.direction;
         let outgoing = outgoing.iter().filter(|_| dir != Direction::Incoming);
         // a self-loop is already listed among the outgoing relationships
         let incoming = incoming.iter().filter(|_| dir == Direction::Incoming || (dir == Direction::Both && cur != end));
-        outgoing.chain(incoming).filter(ok).map(|a| (a.rel, end)).collect()
+        outgoing.chain(incoming).filter(ok).map(|a| (a.rel(), end)).collect()
     }
 
     /// Like [`StepCtx::edges`], following `dir` instead of the pattern's direction.
@@ -1649,22 +1653,22 @@ impl<'a> StepCtx<'a> {
         self.meter.spend(node.degree());
         let mut consider = |a: &Adjacent, outgoing: bool| {
             // a self-loop is already listed among the outgoing relationships
-            if !outgoing && dir == Direction::Both && a.other == cur {
+            if !outgoing && dir == Direction::Both && a.other() == cur {
                 return;
             }
             if !self.types.is_empty() && !self.types.contains(&a.rel_type) {
                 return;
             }
-            if used.contains(&a.rel) {
+            if used.contains(&a.rel()) {
                 return;
             }
             if let Some(m) = &self.rel_props {
                 // only property filters need the relationship itself
-                if !g.relationship(a.rel).is_some_and(|r| props_equal(m, &r.properties)) {
+                if !g.relationship(a.rel()).is_some_and(|r| props_equal(m, &r.properties)) {
                     return;
                 }
             }
-            out.push((a.rel, a.other));
+            out.push((a.rel(), a.other()));
         };
         if matches!(dir, Direction::Outgoing | Direction::Both) {
             node.outgoing().iter().for_each(|a| consider(a, true));

@@ -75,9 +75,9 @@ pub fn encode_to<W: Write + Seek>(catalog: &Catalog, lsn: u64, out: &mut W) -> R
             b.u32(sc.id);
             b.str(&sc.name)?;
             b.u64(g.node_count() as u64);
-            for n in g.nodes() {
+            for (id, n) in g.nodes() {
                 let b = &mut s.enc;
-                b.u64(n.id);
+                b.u64(id);
                 b.strings(&g.node_label_names(n))?;
                 b.stored_properties(&n.properties)?;
                 b.u64(n.created_at);
@@ -85,11 +85,11 @@ pub fn encode_to<W: Write + Seek>(catalog: &Catalog, lsn: u64, out: &mut W) -> R
                 s.maybe_flush()?;
             }
             s.enc.u64(g.relationship_count() as u64);
-            for r in g.relationships() {
+            for (id, r) in g.relationships() {
                 let b = &mut s.enc;
-                b.u64(r.id);
-                b.u64(r.start_node);
-                b.u64(r.end_node);
+                b.u64(id);
+                b.u64(r.start_node());
+                b.u64(r.end_node());
                 b.str(g.rel_type_name(r.rel_type))?;
                 b.stored_properties(&r.properties)?;
                 s.maybe_flush()?;

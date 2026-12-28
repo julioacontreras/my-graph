@@ -211,14 +211,14 @@ impl Matcher<'_, '_> {
                 return Ok(());
             }
             if let Some(m) = &step.rel_props {
-                if !g.relationship(a.rel).is_some_and(|r| props_equal(m, &r.properties)) {
+                if !g.relationship(a.rel()).is_some_and(|r| props_equal(m, &r.properties)) {
                     return Ok(());
                 }
             }
             if free {
                 ways += 1;
-            } else if step.end.matches(g, a.other) {
-                let more = self.ways_along(rest, a.other, remembered)?;
+            } else if step.end.matches(g, a.other()) {
+                let more = self.ways_along(rest, a.other(), remembered)?;
                 ways = ways.checked_add(more).ok_or_else(too_many)?;
             }
             Ok::<_, MyGraphError>(())
@@ -229,7 +229,7 @@ impl Matcher<'_, '_> {
         if step.direction != Direction::Outgoing {
             // a self-loop is already among the outgoing relationships
             let both = step.direction == Direction::Both;
-            node.incoming().iter().filter(|a| !both || a.other != cur).try_for_each(&mut follow)?;
+            node.incoming().iter().filter(|a| !both || a.other() != cur).try_for_each(&mut follow)?;
         }
         if *remembered < MAX_REMEMBERED {
             *remembered += 1;

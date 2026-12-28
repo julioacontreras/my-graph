@@ -71,15 +71,11 @@ impl Store {
 
         let (mut catalog, snapshot_lsn) =
             snapshot::read(&root.join("snapshot.dat"))?.unwrap_or_else(|| (Catalog::new(), 0));
-        let (wal, records) = Wal::open(&root.join("wal.log"), config.sync_on_commit, snapshot_lsn)?;
-        // A new WAL survives a power loss only once its directory entry does.
-        snapshot::sync_dir(root)?;
-
         let mut last_lsn = snapshot_lsn;
         let mut replayed = 0;
-        for rec in records {
+        let wal = Wal::open(&root.join("wal.log"), config.sync_on_commit, snapshot_lsn, &mut |rec| {
             if rec.lsn <= snapshot_lsn {
-                continue;
+                return Ok(());
             }
             if rec.lsn != last_lsn + 1 {
                 return Err(MyGraphError::Corruption(format!(
@@ -95,7 +91,10 @@ impl Store {
             }
             last_lsn = rec.lsn;
             replayed += 1;
-        }
+            Ok(())
+        })?;
+        // A new WAL survives a power loss only once its directory entry does.
+        snapshot::sync_dir(root)?;
         let recovery =
             RecoveryInfo { snapshot_lsn, replayed_records: replayed, truncated_wal_bytes: wal.truncated_bytes() };
         let snapshot_size = snapshot_size(root);

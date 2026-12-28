@@ -3,7 +3,9 @@
 ## Unreleased
 
 A single query can no longer take the whole server down, and queries with
-several `MATCH` clauses need far less memory. All nine queries of LSQB, the
+several `MATCH` clauses need far less memory. Graphs also take about 45 % less
+memory: 245 bytes per node or relationship instead of 448 in the tree of
+`tree_volume`. All nine queries of LSQB, the
 subgraph benchmark of LDBC, now give the right result:
 
 | LSQB | Elements | Memory limit | Correct |
@@ -11,7 +13,7 @@ subgraph benchmark of LDBC, now give the right result:
 | SF0.1, version 0.6.0 | 2.5M | 4 GB | 6 of 9: two syntax errors, one out of memory |
 | SF0.1 | 2.5M | 4 GB | 9 of 9 |
 | SF0.3 | 7.4M | 4 GB | 9 of 9 |
-| SF1 | 26M | 8 GB | 7 of 9: queries 1 and 3 take over 120 s |
+| SF1 | 26M | 8 GB | 9 of 9, with a peak of 2.8 GiB |
 
 Upgrade notes:
 
@@ -51,6 +53,14 @@ Upgrade notes:
   more than a few hundred: each row goes through all of them as it is found, in
   several threads if the search is long. A `LIMIT` stops them all. Query 7 of
   LSQB SF0.1 goes from 633 to 110 ms.
+- Nodes, relationships and their properties are stored in compact blocks, and
+  elements with the same labels or the same property keys share them. Opening a
+  database reads the WAL record by record instead of loading the whole file.
+  The files on disk do not change.
+- Node and relationship ids go up to 2^48 - 1. Ids are assigned in order, so no
+  existing database is near the limit.
+- In the `mygraph-core` crate, `Node` and `Relationship` no longer carry their
+  id: `Graph::nodes()` and `Graph::relationships()` return it next to each one.
 - `count(*)` no longer visits every match when the last steps of a pattern only
   add to the count: the ways to complete it are counted once per node. Query 1
   of LSQB SF0.1 goes from 6.6 s to 55 ms.

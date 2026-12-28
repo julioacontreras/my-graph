@@ -118,7 +118,7 @@ pub(crate) fn call(env: &Env<'_>, name: &str, args: Vec<Val>) -> Result<Val> {
             match &args[0] {
                 Val::Rel(id) => g
                     .relationship(*id)
-                    .map_or(Val::Null, |r| Val::Node(if n == "startnode" { r.start_node } else { r.end_node })),
+                    .map_or(Val::Null, |r| Val::Node(if n == "startnode" { r.start_node() } else { r.end_node() })),
                 other => return Err(type_err(format!("{n}() expects a RELATIONSHIP, got {}", other.type_name()))),
             }
         }
