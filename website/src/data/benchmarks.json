@@ -1,6 +1,6 @@
 {
-  "source": "Graph database benchmark report, 13-11-2026",
-  "mygraphVersion": "0.3.1",
+  "source": "Graph database benchmark report, 28-12-2026",
+  "mygraphVersion": "0.6.0",
   "engines": [
     {
       "id": "neo4j",
@@ -20,7 +20,7 @@
     },
     {
       "id": "mygraph",
-      "name": "MyGraph v0.3"
+      "name": "MyGraph v0.6"
     }
   ],
   "summary": {
@@ -29,57 +29,67 @@
       {
         "label": "Load (100,525 relationships)",
         "values": [
-          "4.1 s",
-          "2.8 s",
-          "9.3 s",
-          "15.1 s",
-          "5.2 s"
+          "5.3 s",
+          "2.7 s",
+          "9.7 s",
+          "4.8 s",
+          "2.1 s"
         ],
-        "best": [1]
+        "best": [
+          4
+        ]
       },
       {
         "label": "Sum of 13 searches (p50)",
         "values": [
-          "384 ms",
-          "377 ms",
-          "1,356 ms",
-          "3,438 ms",
-          "557 ms"
+          "468 ms",
+          "374 ms",
+          "1,100 ms",
+          "1,483 ms",
+          "312 ms"
         ],
-        "best": [1]
+        "best": [
+          4
+        ]
       },
       {
         "label": "Searches won (of 13)",
         "values": [
-          "4",
-          "5",
           "1",
-          "0",
-          "3"
+          "4",
+          "1",
+          "1",
+          "6"
         ],
-        "best": [1]
+        "best": [
+          4
+        ]
       },
       {
         "label": "Updates won (of 7)",
         "values": [
           "0",
-          "5",
+          "2",
           "0",
           "0",
-          "2"
+          "5"
         ],
-        "best": [1]
+        "best": [
+          4
+        ]
       },
       {
         "label": "Memory after load",
         "values": [
-          "2,808 MB",
-          "168 MB",
-          "2,547 MB",
-          "3,398 MB",
-          "186 MB"
+          "2,699 MB",
+          "186 MB",
+          "2,422 MB",
+          "3,399 MB",
+          "113 MB"
         ],
-        "best": [1]
+        "best": [
+          4
+        ]
       },
       {
         "label": "Stability at ×500",
@@ -99,7 +109,7 @@
           "Yes, unchanged",
           "No (own DQL)",
           "Yes, unchanged",
-          "Partly (no MERGE or UNION in v0.3)"
+          "Yes, except 1 of 20"
         ],
         "best": []
       },
@@ -112,26 +122,28 @@
           "Apache 2.0",
           "MIT"
         ],
-        "best": [4]
+        "best": [
+          4
+        ]
       }
     ]
   },
   "highlights": [
     {
-      "value": "186 MB",
-      "text": "after loading 100k relationships, versus 2.8 GB (Neo4j) and 3.4 GB (ArcadeDB). Same order as Memgraph (168 MB)."
+      "value": "113 MB",
+      "text": "after loading 100k relationships, versus 2,699 (Neo4j), 186 (Memgraph), 2,422 (Dgraph) and 3,399 (ArcadeDB) MB."
     },
     {
-      "value": "2nd in updates",
-      "text": "after Memgraph: 408 ms in total versus 182 ms. Deleting a full snapshot (U4) takes 310 ms, versus 1,261 ms for Neo4j."
+      "value": "312 ms",
+      "text": "for the 13 searches in total, versus 468 (Neo4j), 374 (Memgraph), 1,100 (Dgraph) and 1,483 (ArcadeDB) ms."
     },
     {
-      "value": "3 of 13",
-      "text": "searches where MyGraph is the fastest of the five (Q2, Q8 and Q11). The 13 searches sum 557 ms, down from 769 ms in v0.2."
+      "value": "6 of 13",
+      "text": "searches where MyGraph is the fastest of the five (Q2, Q4, Q8, Q9, Q10 and Q11)."
     },
     {
-      "value": "Same results",
-      "text": "as the other four engines in every test and every scale."
+      "value": "310 ms",
+      "text": "for the 7 updates in total, versus 1,059 (Neo4j), 160 (Memgraph), 21,331 (Dgraph) and 1,076 (ArcadeDB) ms."
     }
   ],
   "load": {
@@ -141,19 +153,37 @@
         "scale": "×5",
         "nodes": 535,
         "relationships": 1030,
-        "values": [1501, 27650, 11467, 4906, 43113]
+        "values": [
+          1000,
+          25808,
+          7277,
+          3312,
+          43006
+        ]
       },
       {
         "scale": "×50",
         "nodes": 5092,
         "relationships": 10075,
-        "values": [11861, 46472, 15197, 6607, 37750]
+        "values": [
+          6636,
+          47123,
+          16504,
+          14052,
+          91777
+        ]
       },
       {
         "scale": "×500",
         "nodes": 50677,
         "relationships": 100525,
-        "values": [36944, 54075, 16244, 10031, 29105]
+        "values": [
+          28338,
+          55754,
+          15520,
+          31246,
+          71437
+        ]
       }
     ]
   },
@@ -163,83 +193,167 @@
       {
         "id": "Q1",
         "label": "Impact of a field change (8 hops)",
-        "values": [3.0, 2.3, 4.0, 1874, 33.8],
+        "values": [
+          6.38,
+          2.09,
+          4.12,
+          794,
+          23.9
+        ],
         "rowCount": 48
       },
       {
         "id": "Q2",
         "label": "Data lineage between jobs",
-        "values": [18.9, 14.8, 54.4, 28.5, 12.4],
+        "values": [
+          23.3,
+          16,
+          30.7,
+          23.4,
+          8.44
+        ],
         "rowCount": 1000
       },
       {
         "id": "Q3",
         "label": "Coverage across layers",
-        "values": [27.7, 34.0, 209, 71.1, 92.0],
+        "values": [
+          26.5,
+          22.1,
+          153,
+          57,
+          41.8
+        ],
         "rowCount": 21
       },
       {
         "id": "Q4",
         "label": "Dangling relationships by predicate",
-        "values": [22.2, 19.8, 502, 127, 67.4],
+        "values": [
+          65.9,
+          17.4,
+          468,
+          72.5,
+          10.3
+        ],
         "rowCount": 5
       },
       {
         "id": "Q5",
         "label": "Call cycles",
-        "values": [37.2, 17.4, 67.2, 68.5, 61.8],
+        "values": [
+          35.2,
+          19.6,
+          53.1,
+          40.1,
+          44.1
+        ],
         "rowCount": 1500
       },
       {
         "id": "Q6",
         "label": "Dead code",
-        "values": [31.9, 24.8, 71.2, 750, 63.3],
+        "values": [
+          30,
+          21.4,
+          47.8,
+          99.1,
+          44
+        ],
         "rowCount": 500
       },
       {
         "id": "Q7",
         "label": "Business cluster",
-        "values": [143, 144, 74.7, 201, 107],
+        "values": [
+          164,
+          161,
+          52.4,
+          170,
+          77.9
+        ],
         "rowCount": 8500
       },
       {
         "id": "Q8",
         "label": "Impact UI → DAO → table",
-        "values": [40.9, 36.5, 66.7, 67.5, 33.4],
+        "values": [
+          43.9,
+          38.9,
+          51.9,
+          47.8,
+          22.9
+        ],
         "rowCount": 2500
       },
       {
         "id": "Q9",
         "label": "Tables shared by two systems",
-        "values": [28.5, 22.9, 90.7, 86.7, 25.8],
+        "values": [
+          33.5,
+          25.1,
+          55,
+          27,
+          12.5
+        ],
         "rowCount": 1500
       },
       {
         "id": "Q10",
         "label": "Target profile check",
-        "values": [4.1, 7.9, 8.0, 86.8, 16.4],
+        "values": [
+          6.5,
+          6.83,
+          9.79,
+          99,
+          6.12
+        ],
         "rowCount": 4
       },
       {
         "id": "Q11",
         "label": "Neutrality guard",
-        "values": [20.0, 26.9, 148, 36.2, 18.1],
+        "values": [
+          25.7,
+          27.6,
+          126,
+          33.5,
+          9.72
+        ],
         "rowCount": 1500
       },
       {
         "id": "Q12",
         "label": "Shortest path",
-        "values": [1.1, 13.7, 6.2, 1.9, 1.8],
+        "values": [
+          1.65,
+          9.02,
+          5.42,
+          1.14,
+          1.69
+        ],
         "rowCount": 1
       },
       {
         "id": "Q13",
         "label": "Top 10 by callers",
-        "values": [5.4, 11.5, 53.6, 39.1, 23.3],
+        "values": [
+          5.93,
+          7.34,
+          42.6,
+          18.8,
+          8.72
+        ],
         "rowCount": 10
       }
     ],
-    "sums": [384, 377, 1356, 3438, 557]
+    "sums": [
+      468,
+      374,
+      1100,
+      1483,
+      312
+    ]
   },
   "updates": {
     "unit": "ms",
@@ -247,95 +361,210 @@
       {
         "id": "U1",
         "label": "Rename a field and mark affected nodes",
-        "values": [1.9, 1.3, 2.6, 5.9, 0.9]
+        "values": [
+          4.92,
+          1.21,
+          2.58,
+          4.66,
+          0.83
+        ]
       },
       {
         "id": "U1r",
         "label": "Reverse",
-        "values": [2.2, 1.2, 2.6, 5.4, 0.9]
+        "values": [
+          4.77,
+          1.21,
+          2.68,
+          4.75,
+          0.89
+        ]
       },
       {
         "id": "U2",
         "label": "Create nodes for gaps",
-        "values": [81.9, 34.4, 983, 149, 42.2]
+        "values": [
+          91.5,
+          26.9,
+          784,
+          116,
+          22.4
+        ]
       },
       {
         "id": "U2r",
         "label": "Reverse (delete)",
-        "values": [59.8, 8.2, 1277, 1604, 24.2]
+        "values": [
+          57.8,
+          6.87,
+          884,
+          68.3,
+          13.8
+        ]
       },
       {
         "id": "U3",
         "label": "Resolve dangling relationships",
-        "values": [49.1, 15.6, 359, 362, 19.0]
+        "values": [
+          64.1,
+          18.2,
+          193,
+          48.2,
+          12.9
+        ]
       },
       {
         "id": "U3b",
         "label": "Delete orphans",
-        "values": [20.8, 4.0, 385, 190, 9.9]
+        "values": [
+          21.3,
+          4.77,
+          231,
+          12,
+          4.67
+        ]
       },
       {
         "id": "U4",
         "label": "Delete a full snapshot",
-        "values": [1261, 117, 35316, 21695, 310]
+        "values": [
+          814,
+          100,
+          19200,
+          822,
+          255
+        ]
       }
     ]
   },
   "volume": {
     "caption": "A full tree of 1,082,401 nodes and 1,082,400 relationships: a root, 4 levels below it, 32 children per node",
-    "loadSeconds": [16.5, 12.9, 56.9, 32.2, 210.5],
-    "memoryMB": [3032, 582, 5317, 3409, 5949],
+    "loadSeconds": [
+      18.2,
+      12.9,
+      48.3,
+      22,
+      19.1
+    ],
+    "memoryMB": [
+      2900,
+      509,
+      4912,
+      3386,
+      957
+    ],
     "rows": [
       {
         "id": "T1",
         "label": "Full traversal from the root (*1..4)",
-        "values": [160, 84.5, 959, 913, 721]
+        "values": [
+          132,
+          73.9,
+          null,
+          516,
+          110
+        ]
       },
       {
         "id": "T2",
         "label": "Subtree of a level-1 node (*1..3)",
-        "values": [6.5, 3.7, 27.0, 22.8, 41.8]
+        "values": [
+          6.55,
+          3.29,
+          null,
+          17.3,
+          2.75
+        ]
       },
       {
         "id": "T3",
         "label": "Leaf to root (4 hops)",
-        "values": [0.8, 0.6, 31.0, 0.6, 0.3]
+        "values": [
+          2.42,
+          1.12,
+          null,
+          1.12,
+          0.49
+        ]
       },
       {
         "id": "T4",
         "label": "Grandchildren (2 fixed hops)",
-        "values": [11.3, 9.1, 5.6, 10.3, 2.3]
+        "values": [
+          14,
+          10.6,
+          null,
+          11.5,
+          2.04
+        ]
       },
       {
         "id": "T5",
         "label": "Count per level",
-        "values": [88.8, 83.5, null, 49.9, 933]
+        "values": [
+          73.3,
+          73.6,
+          null,
+          38.3,
+          112
+        ]
       },
       {
         "id": "TU1",
         "label": "Mark 1,056 nodes",
-        "values": [3.1, 0.8, null, 37.6, 2.4]
+        "values": [
+          6.92,
+          0.83,
+          null,
+          12.2,
+          0.86
+        ]
       },
       {
         "id": "TU1r",
         "label": "Reverse",
-        "values": [3.5, 0.8, null, 92.6, 2.2]
+        "values": [
+          6.8,
+          0.78,
+          null,
+          8.95,
+          0.89
+        ]
       },
       {
         "id": "TU2",
         "label": "Move a subtree",
-        "values": [1.2, 0.4, null, 1.1, 0.4]
+        "values": [
+          3.35,
+          0.41,
+          null,
+          1.76,
+          0.37
+        ]
       },
       {
         "id": "TU2r",
         "label": "Reverse",
-        "values": [1.3, 0.4, null, 1.0, 0.4]
+        "values": [
+          3.3,
+          0.42,
+          null,
+          1.75,
+          0.38
+        ]
       }
-    ]
+    ],
+    "note": "MyGraph loads the tree in 19.1 s (third) with 957 MB. It is the fastest in T2, T3, T4, TU2 and TU2r. Dgraph loaded the tree but ran out of memory (6 GB) in the tests."
   },
-  "memoryMB": [2808, 168, 2547, 3398, 186],
+  "memoryMB": [
+    2699,
+    186,
+    2422,
+    3399,
+    113
+  ],
   "licenses": {
-    "checked": "10-11-2026",
+    "checked": "28-12-2026",
     "rows": [
       {
         "label": "Free edition",
@@ -361,7 +590,7 @@
         "label": "Shipped inside your product",
         "values": [
           "Free, complying with GPLv3",
-          "Commercial license (from $25,000/year)",
+          "Commercial license (price on request)",
           "Free",
           "Free",
           "Free"
@@ -392,10 +621,108 @@
     ]
   },
   "versions": [
-    "neo4j:2026.09.0-community",
-    "memgraph/memgraph:3.14.0",
-    "dgraph/standalone:v25.5.0",
-    "arcadedata/arcadedb:26.10.2",
-    "julioacontreras/mygraph:0.3.1 (sha256:7d0027726c1c)"
-  ]
+    "neo4j:2026.11.0-community",
+    "memgraph/memgraph:3.15.0",
+    "dgraph/standalone:v25.5.2",
+    "arcadedata/arcadedb:26.12.1",
+    "mygraph 0.6.0 (local image, commit 249adb5)"
+  ],
+  "bySize": {
+    "versions": [
+      "0.4.0",
+      "0.6.0"
+    ],
+    "sizes": [
+      12000,
+      100000,
+      1000000,
+      6000000
+    ],
+    "rows": [
+      {
+        "label": "Find a node by an indexed property",
+        "values": [
+          [
+            0.181,
+            0.179
+          ],
+          [
+            0.188,
+            0.193
+          ],
+          [
+            0.234,
+            0.207
+          ],
+          [
+            0.218,
+            0.196
+          ]
+        ]
+      },
+      {
+        "label": "Distinct nodes within 9 hops",
+        "values": [
+          [
+            6.95,
+            0.672
+          ],
+          [
+            10.2,
+            3.2
+          ],
+          [
+            19.4,
+            6.78
+          ],
+          [
+            24.6,
+            11.7
+          ]
+        ]
+      },
+      {
+        "label": "Scan all nodes and group",
+        "values": [
+          [
+            1.24,
+            0.671
+          ],
+          [
+            9.3,
+            1.6
+          ],
+          [
+            218,
+            24.2
+          ],
+          [
+            1190,
+            171
+          ]
+        ]
+      },
+      {
+        "label": "Follow all relationships and group",
+        "values": [
+          [
+            3.1,
+            0.868
+          ],
+          [
+            31.4,
+            3.59
+          ],
+          [
+            544,
+            84.8
+          ],
+          [
+            3860,
+            656
+          ]
+        ]
+      }
+    ]
+  }
 }

@@ -16,6 +16,7 @@ const DIAGRAM = ` Python client ─┐            ┌─ mygraph-cli (shell / qu
 const PARTS = [
   { name: "Cypher pipeline", body: "Lexer → parser → semantic checks → rule-based planner → executor." },
   { name: "In-memory graph", body: "Nodes and relationships with label and property indexes." },
+  { name: "Adaptive execution", body: "Small graphs and index lookups use one thread. Long reads on larger graphs are split between threads. CALL db.strategy() shows what is in use." },
   { name: "Persistence", body: "WAL + snapshot checkpoints, crash recovery, torn-write detection, exclusive directory lock." },
   { name: "Wire protocol v1", body: "Documented in PROTOCOL.md. One session per connection.", href: links.protocol },
 ];

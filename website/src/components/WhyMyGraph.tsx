@@ -1,4 +1,7 @@
 import { Section } from "./ui/Section";
+import data from "../data/benchmarks.json";
+
+const memory = Object.fromEntries(data.engines.map((e, i) => [e.id, data.memoryMB[i].toLocaleString("en-US")]));
 
 const typical = [
   "Runs on the JVM",
@@ -8,7 +11,7 @@ const typical = [
 ];
 const ours = [
   "One Rust binary, no garbage collector",
-  "186 MB after loading 100k relationships*",
+  `${memory.mygraph} MB after loading 100k relationships*`,
   "A library in your process, or a TCP server",
   "MIT licensed: ship it inside your product",
 ];
@@ -65,8 +68,8 @@ export function WhyMyGraph() {
         </figure>
       </div>
       <p className="mt-5 text-xs text-muted">
-        * Memory after load at ×500 (50,677 nodes, 100,525 relationships), measured on MyGraph v0.3.1. Neo4j used 2,808 MB
-        and ArcadeDB 3,398 MB in the same test, mostly memory pre-allocated to the JVM.{" "}
+        * Memory after load at ×500 (50,677 nodes, 100,525 relationships), measured on MyGraph v{data.mygraphVersion}. Neo4j used{" "}
+        {memory.neo4j} MB and ArcadeDB {memory.arcadedb} MB in the same test, mostly memory pre-allocated to the JVM.{" "}
         <a href="#benchmarks" className="link">See the benchmark</a>.
       </p>
     </Section>

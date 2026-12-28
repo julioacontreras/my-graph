@@ -14,6 +14,7 @@ export const links = {
   quickRef: `${REPO}#reference`,
   cypher: `${REPO}#cypher-examples`,
   indexes: `${REPO}#indexes-you-create-them`,
+  largeGraphs: `${REPO}#large-graphs`,
   sessions: `${REPO}#sessions-databases-and-scripts`,
   resultFormat: `${REPO}#result-format`,
   usage: `${REPO}#usage`,

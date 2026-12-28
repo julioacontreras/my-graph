@@ -4,6 +4,7 @@ import data from "../../data/benchmarks.json";
 const MY = data.engines.length - 1;
 // As in the report: one decimal below 100 ms, whole numbers above.
 const fmt = (n: number) => (n < 100 ? n.toFixed(1) : Math.round(n).toLocaleString("en-US"));
+const fmtSmall = (n: number) => (n < 10 ? n.toFixed(1) : Math.round(n).toLocaleString("en-US"));
 const fmtInt = (n: number) => n.toLocaleString("en-US");
 const isNumeric = (v: string) => /^[\d,.]+\s*(ms|s|MB)?$/.test(v);
 
@@ -135,6 +136,37 @@ export function VolumeTable() {
         );
       })}
     </Table>
+  );
+}
+
+/** Two versions of MyGraph on graphs of growing size: before, after and how many times faster. */
+export function SizeTable() {
+  const { sizes, rows, versions } = data.bySize;
+  return (
+    <div className="overflow-x-auto rounded-xl border border-line">
+      <table className="w-full min-w-[720px] border-collapse text-left text-sm">
+        <caption className="sr-only">MyGraph v{versions[0]} against v{versions[1]} by graph size, in milliseconds</caption>
+        <thead className="bg-surface text-xs text-muted">
+          <tr>
+            <th scope="col" className="px-4 py-3 font-medium">Query (ms)</th>
+            {sizes.map((n) => <th key={n} scope="col" className="px-3 py-3 text-right font-medium">{fmtInt(n)}</th>)}
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-line">
+          {rows.map((r) => (
+            <tr key={r.label}>
+              <th scope="row" className="px-4 py-2.5 font-medium">{r.label}</th>
+              {r.values.map(([before, after], i) => (
+                <td key={sizes[i]} className="px-3 py-2.5 text-right font-mono text-[13px] text-muted">
+                  {fmtSmall(before)} → <strong className="text-fg">{fmtSmall(after)}</strong>
+                  <span className="block text-xs text-ok">{before / after >= 1.5 ? `${Math.round(before / after)}× faster` : "\u00a0"}</span>
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
   );
 }
 

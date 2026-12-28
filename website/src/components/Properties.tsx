@@ -1,6 +1,7 @@
 import { links } from "../data/links";
 import { Section } from "./ui/Section";
 import { MINOR } from "../data/generated";
+import data from "../data/benchmarks.json";
 
 const PROPS = [
   {
@@ -33,8 +34,13 @@ const PROPS = [
   },
   {
     title: "Light on memory.",
-    body: "Rust, no garbage collector, no heap to size. 186 MB with 100k relationships in our v0.3 benchmark.",
+    body: `Rust, no garbage collector, no heap to size. ${data.memoryMB[data.memoryMB.length - 1]} MB with 100k relationships in our v${data.mygraphVersion} benchmark.`,
     href: "#benchmarks",
+  },
+  {
+    title: "Fast at every size.",
+    body: "The engine picks how to run each query from the size of the graph and the time it takes. Long reads use every processor; short ones pay nothing for it. Nothing to configure.",
+    href: links.largeGraphs,
   },
   {
     title: "MIT licensed.",
@@ -47,7 +53,7 @@ const SECONDARY = [
   "Multiple databases and schemas",
   "Property indexes and a rule-based planner",
   "Unique and not-null constraints",
-  "Built-in procedures: CALL db.labels()",
+  "Built-in procedures: CALL db.labels(), db.strategy()",
   "--json output for scripts and agents",
   "Docker image for amd64 and arm64",
   "Errors with line and column",
@@ -55,7 +61,7 @@ const SECONDARY = [
 
 export function Properties() {
   return (
-    <Section id="features" eyebrow="Features" title="Five properties of the engine.">
+    <Section id="features" eyebrow="Features" title="Six properties of the engine.">
       <ol className="grid gap-px overflow-hidden rounded-2xl border border-line bg-line md:grid-cols-2 lg:grid-cols-3">
         {PROPS.map((p, i) => (
           <li key={p.title} className={`reveal flex flex-col bg-bg p-7 ${i === 0 ? "lg:row-span-1" : ""}`}>
@@ -68,9 +74,9 @@ export function Properties() {
             </a>
           </li>
         ))}
-        <li className="reveal flex flex-col justify-center bg-surface p-7">
+        <li className="reveal flex flex-col justify-center bg-surface p-7 md:col-span-2 lg:col-span-3">
           <p className="mb-3 text-sm font-semibold">Also in v{MINOR}</p>
-          <ul className="space-y-2 text-sm text-muted">
+          <ul className="grid gap-2 text-sm text-muted sm:grid-cols-2 lg:grid-cols-3">
             {SECONDARY.map((s) => (
               <li key={s} className="flex gap-2">
                 <svg className="mt-0.5 shrink-0 text-link" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg>

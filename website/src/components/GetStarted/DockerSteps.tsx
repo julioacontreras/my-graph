@@ -80,7 +80,7 @@ export function DockerSteps() {
       </Step>
 
       <Step n={3} title="Manage the container">
-        <div className="overflow-x-auto rounded-xl border border-line">
+        <div className="relative overflow-x-auto rounded-xl border border-line">
           <table className="w-full text-left text-sm">
             <caption className="sr-only">Docker Compose commands</caption>
             <thead className="bg-surface text-muted">
