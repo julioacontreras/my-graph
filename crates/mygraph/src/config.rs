@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use mygraph_core::Tuning;
+
 /// Instance configuration.
 ///
 /// ```
@@ -13,6 +15,7 @@ pub struct Config {
     pub(crate) sync_on_commit: bool,
     pub(crate) checkpoint_wal_bytes: u64,
     pub(crate) path_cache_entries: usize,
+    pub(crate) tuning: Tuning,
 }
 
 impl Default for Config {
@@ -23,6 +26,7 @@ impl Default for Config {
             sync_on_commit: true,
             checkpoint_wal_bytes: 64 * 1024 * 1024,
             path_cache_entries: mygraph_core::DEFAULT_PATH_CACHE_ENTRIES,
+            tuning: Tuning::default(),
         }
     }
 }
@@ -59,6 +63,29 @@ impl Config {
     /// could affect them, so results never differ from an uncached search.
     pub fn path_cache_entries(mut self, entries: usize) -> Self {
         self.path_cache_entries = entries;
+        self
+    }
+
+    /// Whether larger graphs use strategies that do not pay off on small ones,
+    /// such as splitting long reads between threads (default `true`). Results
+    /// are the same either way. `CALL db.strategy()` shows what is in use.
+    pub fn adaptive(mut self, adaptive: bool) -> Self {
+        let threads = self.tuning.threads;
+        self.tuning = Tuning { threads, ..if adaptive { Tuning::default() } else { Tuning::off() } };
+        self
+    }
+
+    /// Most threads used to run queries, counting the callers' own (default:
+    /// the processors available). With 1, each query uses one thread.
+    pub fn threads(mut self, threads: usize) -> Self {
+        self.tuning.threads = threads.max(1);
+        self
+    }
+
+    /// Replaces every threshold, for benchmarks and tests.
+    #[doc(hidden)]
+    pub fn tuning(mut self, tuning: Tuning) -> Self {
+        self.tuning = tuning;
         self
     }
 

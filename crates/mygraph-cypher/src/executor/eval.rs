@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use mygraph_core::{Graph, MyGraphError, NodeId, RelId, Result, Value, MAX_VALUE_NESTING};
+use mygraph_core::{Graph, MyGraphError, NodeId, RelId, Result, Tuning, Value, MAX_VALUE_NESTING};
 use regex::Regex;
 
 use crate::ast::{is_aggregate_function, BinaryOp, Expr, Name, UnaryOp};
@@ -469,6 +469,7 @@ pub(crate) struct Env<'a> {
     pub params: &'a BTreeMap<String, Val>,
     /// Compiled `=~` patterns, shared by every row of one query.
     pub regexes: &'a RegexCache,
+    pub tuning: &'a Tuning,
 }
 
 /// Cache of compiled regular expressions, keyed by the source pattern.

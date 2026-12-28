@@ -12,6 +12,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use crate::error::{MyGraphError, Result};
 use crate::path_cache::{CachedPaths, PathCache, PathKey, SharedPathCache};
 use crate::props::{KeyInterner, Properties};
+use crate::strategy::{StrategyState, Tier, Tuning};
 use crate::value::{NodeValue, PropertyMap, RelationshipValue, Value, MAX_VALUE_NESTING};
 
 pub type NodeId = u64;
@@ -470,6 +471,7 @@ pub struct Graph {
     constraints: BTreeMap<String, ConstraintInfo>,
     /// Results of shortest-path searches, kept valid by [`Graph::apply`].
     path_cache: SharedPathCache,
+    strategy: StrategyState,
 }
 
 fn node_not_found(id: NodeId) -> MyGraphError {
@@ -539,6 +541,7 @@ impl Graph {
             prop_index: HashMap::new(),
             constraints: BTreeMap::new(),
             path_cache: SharedPathCache::default(),
+            strategy: StrategyState::default(),
         }
     }
 
@@ -565,6 +568,15 @@ impl Graph {
         let c = self.path_cache.lock();
         let (hits, misses) = c.stats();
         (c.len(), hits, misses)
+    }
+
+    /// The size class of this graph, which decides the strategies it may use.
+    pub fn tier(&self, tuning: &Tuning) -> Tier {
+        self.strategy.tier(tuning, self.nodes.len() + self.relationships.len())
+    }
+
+    pub fn strategy(&self) -> &StrategyState {
+        &self.strategy
     }
 
     fn path_cache(&mut self) -> &mut PathCache {

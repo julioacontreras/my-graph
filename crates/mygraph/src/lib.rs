@@ -31,6 +31,8 @@ fn read_only(statements: &[Statement]) -> bool {
 use mygraph_storage::{RecoveryInfo, Store, StoreConfig};
 
 pub use config::Config;
+#[doc(hidden)]
+pub use mygraph_core::Tuning;
 pub use mygraph_core::{MyGraphError, NodeValue, PropertyMap, RelationshipValue, Result, Value};
 pub use mygraph_cypher::QueryStats;
 pub use result::QueryResult;
@@ -225,7 +227,7 @@ impl Inner {
     fn read_query(&self, session: &SessionState, q: &Query, params: &Params) -> Result<ExecResult> {
         let graph = &self.catalog.database(&session.database)?.schema(&session.schema)?.graph;
         graph.set_path_cache_capacity(self.config.path_cache_entries);
-        mygraph_cypher::execute_read(q, graph, params)
+        mygraph_cypher::execute_read(q, graph, params, &self.config.tuning)
     }
 
     fn run_statement(&mut self, session: &mut SessionState, stmt: &Statement, params: &Params) -> Result<QueryResult> {
@@ -262,7 +264,8 @@ impl Inner {
         let mark = journal.mark();
         let (graph, ids) = self.catalog.database_mut(db)?.write_parts(schema)?;
         graph.set_path_cache_capacity(self.config.path_cache_entries);
-        let result = mygraph_cypher::execute(q, &mut WriteContext::new(graph, ids, journal), params)?;
+        let result =
+            mygraph_cypher::execute(q, &mut WriteContext::new(graph, ids, journal), params, &self.config.tuning)?;
         // Constraints are checked once the whole statement has run; the caller
         // rolls the statement back if this fails.
         graph.check_constraints(&journal.changes()[mark..])?;

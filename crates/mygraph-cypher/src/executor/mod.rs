@@ -15,11 +15,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::AddAssign;
 use std::sync::Arc;
 
-use mygraph_core::{Graph, MyGraphError, NodeId, PropertyMap, Result, Value, WriteContext};
+use mygraph_core::{Graph, MyGraphError, NodeId, PropertyMap, Result, Tier, Tuning, Value, WriteContext};
 
 use crate::ast::*;
 use eval::{arithmetic, group_key, order_cmp, push_key, type_err, Env, GroupKey, RegexCache, Row, Val};
-use matcher::Sink;
+use matcher::{Matcher, Rows, Sink};
 
 /// Counters describing what a query changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -65,21 +65,45 @@ pub(crate) fn procedure(name: &str) -> Option<&'static procedures::Procedure> {
 
 /// Runs a query against one schema graph. All changes go through `ctx`, so the
 /// caller can commit or roll them back.
-pub fn execute(query: &Query, ctx: &mut WriteContext<'_>, params: &BTreeMap<String, Value>) -> Result<ExecResult> {
-    run(query, &mut Target::Write(ctx), params)
+pub fn execute(
+    query: &Query,
+    ctx: &mut WriteContext<'_>,
+    params: &BTreeMap<String, Value>,
+    tuning: &Tuning,
+) -> Result<ExecResult> {
+    run(query, &mut Target::Write(ctx), params, tuning)
 }
 
 /// Runs a read-only query (see [`Query::is_read_only`]) against a shared
-/// graph, so several can run at once. A writing query is an error.
-pub fn execute_read(query: &Query, graph: &Graph, params: &BTreeMap<String, Value>) -> Result<ExecResult> {
-    run(query, &mut Target::Read(graph), params)
+/// graph, so several can run at once. A writing query is an error. The query
+/// may use the strategies that `tuning` allows for the size of the graph.
+pub fn execute_read(
+    query: &Query,
+    graph: &Graph,
+    params: &BTreeMap<String, Value>,
+    tuning: &Tuning,
+) -> Result<ExecResult> {
+    run(query, &mut Target::Read(graph), params, tuning)
 }
 
-fn run(query: &Query, target: &mut Target<'_, '_>, params: &BTreeMap<String, Value>) -> Result<ExecResult> {
+fn run(
+    query: &Query,
+    target: &mut Target<'_, '_>,
+    params: &BTreeMap<String, Value>,
+    tuning: &Tuning,
+) -> Result<ExecResult> {
     crate::semantic::check_query(query)?;
     let params: BTreeMap<String, Val> = params.iter().map(|(k, v)| (k.clone(), Val::from_value(v))).collect();
     let regexes = RegexCache::default();
-    let mut exec = Executor { params: &params, stats: QueryStats::default(), regexes: &regexes, names: &query.names };
+    let adaptive = matches!(target, Target::Read(g) if g.tier(tuning) > Tier::Small);
+    let mut exec = Executor {
+        tuning,
+        adaptive,
+        params: &params,
+        stats: QueryStats::default(),
+        regexes: &regexes,
+        names: &query.names,
+    };
     exec.run(query, target)
 }
 
@@ -107,6 +131,9 @@ impl<'w> Target<'_, 'w> {
 }
 
 struct Executor<'p> {
+    tuning: &'p Tuning,
+    /// Whether the query may use the strategies for larger graphs.
+    adaptive: bool,
     params: &'p BTreeMap<String, Val>,
     stats: QueryStats,
     regexes: &'p RegexCache,
@@ -137,7 +164,7 @@ impl Executor<'_> {
     where
         Self: 'g,
     {
-        Env { graph, params: self.params, regexes: self.regexes }
+        Env { graph, params: self.params, regexes: self.regexes, tuning: self.tuning }
     }
 
     fn run(&mut self, q: &Query, target: &mut Target<'_, '_>) -> Result<ExecResult> {
@@ -174,8 +201,16 @@ impl Executor<'_> {
                     let (_, next) = clauses.next().expect("checked by aggregated");
                     let p = aggregated(Some(next)).expect("checked above");
                     let env = self.env(g);
-                    let mut groups = Groups::new(&env, Projected::new(self.names, p, None)?);
-                    self.match_into(g, rows, *optional, patterns, filter.as_ref(), &mut groups)?;
+                    let mut groups = Groups::new(&env, Arc::new(Projected::new(self.names, p, None)?));
+                    self.match_into(
+                        g,
+                        rows,
+                        *optional,
+                        patterns,
+                        filter.as_ref(),
+                        Some(p),
+                        Output::Groups(&mut groups),
+                    )?;
                     let projected = self.finish_projection(g, groups.finish()?, p)?;
                     match next {
                         Clause::With { filter: Some(f), .. } => filter_rows(&self.env(g), projected, f)?,
@@ -189,8 +224,15 @@ impl Executor<'_> {
                     }
                 }
                 Clause::Match { optional, patterns, filter } => {
-                    let max = self.rows_needed(target.graph(), q.clauses.get(i + 1));
-                    self.do_match(target.graph(), rows, *optional, patterns, filter.as_ref(), max)?
+                    let next = match q.clauses.get(i + 1) {
+                        Some(Clause::Return(p) | Clause::With { projection: p, .. }) => Some(p),
+                        _ => None,
+                    };
+                    let g = target.graph();
+                    let mut found = matcher::Rows { rows: Vec::new(), max: self.rows_needed(g, next) };
+                    let out = Output::Rows(&mut found);
+                    self.match_into(g, rows, *optional, patterns, filter.as_ref(), next, out)?;
+                    found.rows
                 }
                 Clause::Create { patterns } => {
                     let ctx = target.writer()?;
@@ -287,8 +329,8 @@ impl Executor<'_> {
 
     /// How many rows of a MATCH the clause after it uses: `SKIP` + `LIMIT`
     /// when it is a projection that takes rows as they come, otherwise all.
-    fn rows_needed(&self, graph: &Graph, next: Option<&Clause>) -> usize {
-        let Some(Clause::Return(p) | Clause::With { projection: p, .. }) = next else { return usize::MAX };
+    fn rows_needed(&self, graph: &Graph, next: Option<&Projection>) -> usize {
+        let Some(p) = next else { return usize::MAX };
         if p.distinct || !p.order_by.is_empty() || p.items.iter().any(|i| i.expr.contains_aggregate()) {
             return usize::MAX;
         }
@@ -303,21 +345,9 @@ impl Executor<'_> {
         limit.saturating_add(skip).max(1)
     }
 
-    fn do_match(
-        &self,
-        graph: &Graph,
-        rows: Vec<Row>,
-        optional: bool,
-        patterns: &[PathPattern],
-        filter: Option<&Expr>,
-        max: usize,
-    ) -> Result<Vec<Row>> {
-        let mut out = matcher::Rows { rows: Vec::new(), max };
-        self.match_into(graph, rows, optional, patterns, filter, &mut out)?;
-        Ok(out.rows)
-    }
-
-    /// Sends the matches of every input row to `out`.
+    /// Sends the matches of every input row to `out`. `next` is the projection
+    /// that receives them, if any.
+    #[allow(clippy::too_many_arguments)]
     fn match_into(
         &self,
         graph: &Graph,
@@ -325,24 +355,26 @@ impl Executor<'_> {
         optional: bool,
         patterns: &[PathPattern],
         filter: Option<&Expr>,
-        out: &mut dyn Sink,
+        next: Option<&Projection>,
+        mut out: Output<'_, '_, '_>,
     ) -> Result<()> {
         let Some(sample) = rows.first() else { return Ok(()) };
         let env = self.env(graph);
-        let matcher = matcher::Matcher::new(&env, patterns, filter, sample);
+        let mut matcher = matcher::Matcher::new(&env, patterns, filter, sample);
+        if matcher::only_reachability(patterns, filter, next, sample) {
+            matcher = matcher.reach_only();
+        }
         for mut row in rows {
-            if out.full() {
+            if out.sink().full() {
                 break;
             }
-            let mut counted = Counted { out: &mut *out, rows: 0 };
-            matcher.run(&row, &mut counted)?;
-            if counted.rows == 0 && optional {
+            if out.matches(&matcher, &row, self.adaptive)? == 0 && optional {
                 for v in patterns.iter().flat_map(|p| p.variables()) {
                     if !row.contains(v) {
                         row.insert(v, Val::Null);
                     }
                 }
-                out.push(&row)?;
+                out.sink().push(&row)?;
             }
         }
         Ok(())
@@ -689,7 +721,7 @@ impl Executor<'_> {
             }
             produced
         } else {
-            let mut groups = Groups::new(&env, projected);
+            let mut groups = Groups::new(&env, Arc::new(projected));
             for row in &rows {
                 groups.push(row)?;
             }
@@ -798,6 +830,67 @@ fn aggregated(clause: Option<&Clause>) -> Option<&Projection> {
     (!p.star && p.items.iter().any(|i| i.expr.contains_aggregate())).then_some(p)
 }
 
+/// Where the matches of a MATCH clause go.
+enum Output<'o, 'e, 'g> {
+    Rows(&'o mut Rows),
+    Groups(&'o mut Groups<'e, 'g>),
+}
+
+impl Output<'_, '_, '_> {
+    fn sink(&mut self) -> &mut dyn Sink {
+        match self {
+            Output::Rows(r) => *r,
+            Output::Groups(g) => *g,
+        }
+    }
+
+    /// Adds the matches of `row` and returns how many there are. With `split`,
+    /// a long search uses several threads; the outcome is the same.
+    fn matches(&mut self, matcher: &Matcher<'_, '_>, row: &Row, split: bool) -> Result<usize> {
+        let mut counted = Counted { out: self.sink(), rows: 0 };
+        if !split {
+            matcher.run(row, &mut counted)?;
+            return Ok(counted.rows);
+        }
+        match self {
+            // with a LIMIT, the first matches are enough
+            Output::Rows(r) if r.max != usize::MAX => {
+                let mut counted = Counted { out: *r, rows: 0 };
+                matcher.run(row, &mut counted)?;
+                Ok(counted.rows)
+            }
+            Output::Rows(r) => {
+                let before = r.rows.len();
+                let parts = matcher.run_split(row, *r, &|_, search| {
+                    let mut rows = Rows { rows: Vec::new(), max: usize::MAX };
+                    search(&mut rows)?;
+                    Ok(rows.rows)
+                })?;
+                r.rows.extend(parts.into_iter().flatten());
+                Ok(r.rows.len() - before)
+            }
+            Output::Groups(g) => {
+                let projected = Arc::clone(&g.projected);
+                let mut counted = Counted { out: *g, rows: 0 };
+                let parts = matcher.run_split(row, &mut counted, &|env, search| {
+                    let mut part = Groups::new(env, Arc::clone(&projected));
+                    part.partial = true;
+                    let mut counted = Counted { out: &mut part, rows: 0 };
+                    search(&mut counted)?;
+                    let rows = counted.rows;
+                    Ok((rows, part.groups))
+                })?;
+                let mut found = counted.rows;
+                for (rows, groups) in parts {
+                    found += rows;
+                    g.absorb(groups)?;
+                }
+                Ok(found)
+            }
+        }
+    }
+}
+
 /// Counts the rows sent to another sink.
 struct Counted<'s> {
     out: &'s mut dyn Sink,
@@ -876,7 +969,9 @@ struct Group {
 /// Groups rows and aggregates each group, one row at a time.
 struct Groups<'e, 'g> {
     env: &'e Env<'g>,
-    projected: Projected,
+    projected: Arc<Projected>,
+    /// These groups will be added to others: see [`Accumulator::absorb`].
+    partial: bool,
     /// In order of their first row.
     groups: Vec<Group>,
     index: HashMap<GroupKey, usize>,
@@ -886,10 +981,11 @@ struct Groups<'e, 'g> {
 }
 
 impl<'e, 'g> Groups<'e, 'g> {
-    fn new(env: &'e Env<'g>, projected: Projected) -> Self {
+    fn new(env: &'e Env<'g>, projected: Arc<Projected>) -> Self {
         Groups {
             env,
             projected,
+            partial: false,
             groups: Vec::new(),
             index: HashMap::new(),
             key: Vec::new(),
@@ -897,11 +993,33 @@ impl<'e, 'g> Groups<'e, 'g> {
         }
     }
 
+    fn new_accs(&self) -> Vec<Accumulator> {
+        self.projected.aggs.iter().map(Accumulator::new).collect()
+    }
+
+    /// Adds groups made from the rows that follow the ones seen so far.
+    fn absorb(&mut self, partial: Vec<Group>) -> Result<()> {
+        for group in partial {
+            let key = group_key(&group.key);
+            let gi = match self.index.get(&key) {
+                Some(&gi) => gi,
+                None => {
+                    self.groups.push(Group { key: group.key, accs: self.new_accs(), scope: group.scope });
+                    self.index.insert(key, self.groups.len() - 1);
+                    self.groups.len() - 1
+                }
+            };
+            for (acc, other) in self.groups[gi].accs.iter_mut().zip(group.accs) {
+                acc.absorb(other)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The projected row of each group, with its scope for ORDER BY.
     fn finish(mut self) -> Result<Vec<(Row, Row)>> {
-        let new_accs = |aggs: &[AggSpec]| aggs.iter().map(Accumulator::new).collect();
         if self.groups.is_empty() && self.projected.items.iter().all(|x| x.2) {
-            self.groups.push(Group { key: Vec::new(), accs: new_accs(&self.projected.aggs), scope: Row::new() });
+            self.groups.push(Group { key: Vec::new(), accs: self.new_accs(), scope: Row::new() });
         }
         let mut produced = Vec::with_capacity(self.groups.len());
         for Group { key, accs, mut scope } in self.groups {
@@ -934,7 +1052,7 @@ impl Sink for Groups<'_, '_> {
             None => {
                 self.groups.push(Group {
                     key: std::mem::take(&mut self.key),
-                    accs: self.projected.aggs.iter().map(Accumulator::new).collect(),
+                    accs: self.new_accs(),
                     scope: row.visible(),
                 });
                 self.index.insert(self.key_bytes.clone(), self.groups.len() - 1);
@@ -943,7 +1061,11 @@ impl Sink for Groups<'_, '_> {
         };
         for (acc, spec) in self.groups[gi].accs.iter_mut().zip(&self.projected.aggs) {
             let v = spec.arg.as_ref().map(|a| self.env.eval(a, row)).transpose()?;
-            acc.update(v)?;
+            if self.partial {
+                acc.defer(v)?;
+            } else {
+                acc.update(v)?;
+            }
         }
         Ok(())
     }
@@ -1043,12 +1165,10 @@ impl Accumulator {
         if self.distinct && !self.seen.insert(group_key([&v])) {
             return Ok(());
         }
+        self.check_type(&v)?;
         match self.func {
             AggFn::Count => self.count += 1,
             AggFn::Sum => {
-                if !matches!(v, Val::Int(_) | Val::Float(_)) {
-                    return Err(type_err(format!("sum() expects numbers, got {}", v.type_name())));
-                }
                 self.sum = arithmetic(BinaryOp::Add, std::mem::replace(&mut self.sum, Val::Null), v)?;
             }
             AggFn::Avg => match v {
@@ -1060,27 +1180,63 @@ impl Accumulator {
                     self.float_sum += f;
                     self.count += 1;
                 }
-                other => return Err(type_err(format!("avg() expects numbers, got {}", other.type_name()))),
+                _ => unreachable!("checked above"),
             },
-            AggFn::Min | AggFn::Max => {
-                let replace = match &self.best {
-                    None => true,
-                    Some(b) => {
-                        let c = order_cmp(&v, b);
-                        if self.func == AggFn::Min {
-                            c.is_lt()
-                        } else {
-                            c.is_gt()
-                        }
-                    }
-                };
-                if replace {
-                    self.best = Some(v);
-                }
-            }
+            AggFn::Min | AggFn::Max => self.keep_best(v),
             AggFn::Collect => self.items.push(v),
         }
         Ok(())
+    }
+
+    /// [`Accumulator::update`] for a part of the rows, to [`absorb`] later.
+    /// Counts and extremes are worked out here. The rest only keeps its values:
+    /// adding floats in another order would change the result.
+    ///
+    /// [`absorb`]: Accumulator::absorb
+    fn defer(&mut self, v: Option<Val>) -> Result<()> {
+        let Some(v) = v else {
+            self.count += 1;
+            return Ok(());
+        };
+        if v == Val::Null || (self.distinct && !self.seen.insert(group_key([&v]))) {
+            return Ok(());
+        }
+        self.check_type(&v)?;
+        match self.func {
+            _ if self.distinct => self.items.push(v),
+            AggFn::Count => self.count += 1,
+            AggFn::Min | AggFn::Max => self.keep_best(v),
+            AggFn::Sum | AggFn::Avg | AggFn::Collect => self.items.push(v),
+        }
+        Ok(())
+    }
+
+    /// Adds what `other` gathered with [`Accumulator::defer`] from later rows.
+    fn absorb(&mut self, other: Accumulator) -> Result<()> {
+        self.count += other.count;
+        if let Some(v) = other.best {
+            self.keep_best(v);
+        }
+        other.items.into_iter().try_for_each(|v| self.update(Some(v)))
+    }
+
+    fn check_type(&self, v: &Val) -> Result<()> {
+        let name = match self.func {
+            AggFn::Sum => "sum",
+            AggFn::Avg => "avg",
+            _ => return Ok(()),
+        };
+        match v {
+            Val::Int(_) | Val::Float(_) => Ok(()),
+            _ => Err(type_err(format!("{name}() expects numbers, got {}", v.type_name()))),
+        }
+    }
+
+    fn keep_best(&mut self, v: Val) {
+        let better = |c: std::cmp::Ordering| if self.func == AggFn::Min { c.is_lt() } else { c.is_gt() };
+        if self.best.as_ref().is_none_or(|b| better(order_cmp(&v, b))) {
+            self.best = Some(v);
+        }
     }
 
     fn finish(self) -> Val {

@@ -19,13 +19,42 @@
 //! changes how fast results are found, not which results are found.
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
-use mygraph_core::{Adjacent, Graph, LabelId, NodeId, PathKey, Properties, RelId, Result, Value, ValueRange};
+use mygraph_core::{
+    Adjacent, Graph, Helpers, IdMap, IdSet, LabelId, NodeId, PathKey, Properties, RelId, Result, Value, ValueRange,
+};
 
 use crate::ast::*;
-use crate::executor::eval::{equals, type_err, Env, Row, Val};
+use crate::executor::eval::{equals, type_err, Env, RegexCache, Row, Val};
 use crate::executor::paths::{self, Path};
+
+/// What one part of a split search returns, given its environment and a
+/// function that runs the search into a sink.
+pub(crate) type Part<'a, P> = dyn Fn(&Env<'_>, &mut dyn FnMut(&mut dyn Sink) -> Result<()>) -> Result<P> + Sync + 'a;
+
+/// Parts per thread when a search is split. More than one, because parts can
+/// take very different times.
+const PARTS_PER_THREAD: usize = 4;
+
+/// The independent pieces a search can be split into, in result order.
+enum Tasks {
+    /// Start candidates of the first path.
+    Starts(Vec<NodeId>),
+    /// Relationships followed from the only start candidate.
+    Edges(Vec<(RelId, NodeId)>),
+}
+
+impl Tasks {
+    fn len(&self) -> usize {
+        match self {
+            Tasks::Starts(ids) => ids.len(),
+            Tasks::Edges(edges) => edges.len(),
+        }
+    }
+}
 
 /// Where the matcher sends the rows it finds. The row is the matcher's working
 /// copy: it may hold hidden variables, and it changes after the call.
@@ -131,6 +160,46 @@ struct Plan {
     /// Conjuncts checked when their last variable becomes bound.
     conj: Vec<Conjunct>,
     hints: Vec<Hint>,
+    /// See [`Matcher::reach_only`].
+    reach_only: bool,
+}
+
+/// Whether a MATCH of `patterns` followed by `next` gives the same result when
+/// each node a variable-length step reaches is found once, instead of once per
+/// path: nothing uses the relationships, and duplicates make no difference.
+pub(crate) fn only_reachability(
+    patterns: &[PathPattern],
+    filter: Option<&Expr>,
+    next: Option<&Projection>,
+    sample: &Row,
+) -> bool {
+    let ([p], Some(next)) = (patterns, next) else { return false };
+    let [(rp, end)] = &p.steps[..] else { return false };
+    if p.name.is_some() || p.shortest.is_some() || rp.length.is_none_or(|len| len.min > 1) {
+        return false;
+    }
+    // aggregates that ignore repeated values
+    let mut all_ignore = true;
+    let mut aggregates = false;
+    for item in &next.items {
+        item.expr.walk(&mut |e| match e {
+            Expr::CountStar => all_ignore = false,
+            Expr::FunctionCall { name, distinct, .. } if is_aggregate_function(name) => {
+                aggregates = true;
+                all_ignore &= *distinct || name.eq_ignore_ascii_case("min") || name.eq_ignore_ascii_case("max");
+            }
+            _ => {}
+        });
+    }
+    if !all_ignore || !(aggregates || next.distinct) {
+        return false;
+    }
+    let Some(rel) = &rp.variable else { return true };
+    let used = (next.items.iter().map(|i| &i.expr))
+        .chain(next.order_by.iter().map(|o| &o.expr))
+        .chain(filter)
+        .chain([&p.start.properties, &rp.properties, &end.properties].into_iter().flatten());
+    !next.star && !sample.contains(rel) && !used.into_iter().any(|e| expr_vars(e).contains(rel))
 }
 
 fn expr_vars(e: &Expr) -> Vec<Name> {
@@ -343,7 +412,7 @@ impl<'e, 'g> Matcher<'e, 'g> {
                 p
             })
             .collect();
-        let mut m = Matcher { env, plan: Arc::new(Plan { pats: Vec::new(), pre, conj, hints }) };
+        let mut m = Matcher { env, plan: Arc::new(Plan { pats: Vec::new(), pre, conj, hints, reach_only: false }) };
         let pats = if inline_props_depend_on(&patterns, &local) {
             patterns.into_iter().map(|p| m.written_order(p)).collect()
         } else {
@@ -351,6 +420,15 @@ impl<'e, 'g> Matcher<'e, 'g> {
         };
         Arc::get_mut(&mut m.plan).expect("not shared yet").pats = pats;
         m
+    }
+
+    /// Finds each node that the variable-length step reaches once per start
+    /// node. Only when [`only_reachability`] holds.
+    pub fn reach_only(mut self) -> Self {
+        let plan = Arc::get_mut(&mut self.plan).expect("not shared yet");
+        plan.reach_only = true;
+        plan.pats[0].pat.steps[0].0.variable = None;
+        self
     }
 
     /// A path planned in written order (anchored on its first node).
@@ -552,6 +630,135 @@ impl<'e, 'g> Matcher<'e, 'g> {
             self.match_patterns(0, &mut row.clone(), &mut Vec::new(), out)?;
         }
         Ok(())
+    }
+
+    /// Like [`Matcher::run`], but splits the search between threads once it
+    /// has run for `parallel_after`. What was found until then is in `out`; the
+    /// result holds the rest, one `part` after another in the same order.
+    /// `out` must want every row.
+    pub fn run_split<P: Send>(&self, row: &Row, out: &mut dyn Sink, part: &Part<'_, P>) -> Result<Vec<P>> {
+        let tuning = self.env.tuning;
+        let first = &self.plan.pats[0].pat;
+        if tuning.threads < 2 || first.shortest.is_some() {
+            self.run(row, out)?;
+            return Ok(Vec::new());
+        }
+        if !self.admits(row)? {
+            return Ok(Vec::new());
+        }
+        let check = NodeCheck::new(self.env, &first.start, row)?;
+        if check.never() {
+            return Ok(Vec::new());
+        }
+        let began = Instant::now();
+        let starts = self.start_candidates(&first.start, first.steps.first().map(|(r, _)| r), row)?;
+        let implies = starts.implies;
+        let mut row = row.clone();
+        let tasks = match (&starts.ids[..], first.steps.is_empty()) {
+            (&[start], false) if !self.plan.reach_only => {
+                if !check.matches(self.env.graph, start)
+                    || !self.bind_known(&mut row, &first.start.variable, Val::Node(start), implies)?
+                {
+                    return Ok(Vec::new());
+                }
+                let (rp, np) = &first.steps[0];
+                let Some(st) = StepCtx::new(self.env, rp, np, &row)? else { return Ok(Vec::new()) };
+                if let Some(len) = rp.length {
+                    self.reach_var(0, 0, &st, len, start, &mut row, &mut Vec::new(), &[], out)?;
+                    if len.max == Some(0) {
+                        return Ok(Vec::new());
+                    }
+                }
+                Tasks::Edges(st.edges(self.env.graph, start, &[]))
+            }
+            _ => Tasks::Starts(starts.ids),
+        };
+        // the clock is read once per batch; the tasks of a scan are short
+        let batch = if matches!(tasks, Tasks::Starts(_)) { 64 } else { 1 };
+        let mut next = 0;
+        while next < tasks.len() {
+            if tasks.len() - next >= 2 && began.elapsed() >= tuning.parallel_after {
+                let helpers = Helpers::reserve((tuning.threads - 1).min(tasks.len() - next - 1), tuning.threads - 1);
+                if helpers.count() > 0 {
+                    self.env.graph.strategy().count_parallel_query();
+                    return self.run_parts(&tasks, next, implies, &row, helpers.count() + 1, part);
+                }
+                // every thread is busy with other queries: go on in this one
+            }
+            let end = (next + batch).min(tasks.len());
+            self.run_tasks(&tasks, next..end, &check, implies, &mut row, out)?;
+            next = end;
+        }
+        Ok(Vec::new())
+    }
+
+    /// Runs the tasks from `next` on in `threads` threads, this one included.
+    fn run_parts<P: Send>(
+        &self,
+        tasks: &Tasks,
+        next: usize,
+        implies: Option<usize>,
+        row: &Row,
+        threads: usize,
+        part: &Part<'_, P>,
+    ) -> Result<Vec<P>> {
+        let size = (tasks.len() - next).div_ceil(threads * PARTS_PER_THREAD);
+        let (claimed, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let done: Mutex<Vec<(usize, Result<P>)>> = Mutex::new(Vec::new());
+        let (graph, params, tuning, plan) = (self.env.graph, self.env.params, self.env.tuning, &self.plan);
+        let work = || {
+            let regexes = RegexCache::default(); // not shared: threads would wait for each other
+            let env = Env { graph, params, regexes: &regexes, tuning };
+            let m = Matcher { env: &env, plan: Arc::clone(plan) };
+            let mut row = row.clone();
+            while !failed.load(Ordering::Relaxed) {
+                let i = claimed.fetch_add(1, Ordering::Relaxed);
+                let from = next + i * size;
+                if from >= tasks.len() {
+                    break;
+                }
+                let range = from..(from + size).min(tasks.len());
+                let result = NodeCheck::new(&env, &m.plan.pats[0].pat.start, &row).and_then(|check| {
+                    part(&env, &mut |sink| m.run_tasks(tasks, range.clone(), &check, implies, &mut row, sink))
+                });
+                failed.fetch_or(result.is_err(), Ordering::Relaxed);
+                done.lock().unwrap_or_else(|e| e.into_inner()).push((i, result));
+            }
+        };
+        std::thread::scope(|s| {
+            for _ in 1..threads {
+                s.spawn(work);
+            }
+            work();
+        });
+        let mut done = done.into_inner().unwrap_or_else(|e| e.into_inner());
+        // Parts are claimed in order, so the first error in result order is
+        // always here, whichever thread failed first.
+        done.sort_unstable_by_key(|(i, _)| *i);
+        done.into_iter().map(|(_, r)| r).collect()
+    }
+
+    fn run_tasks(
+        &self,
+        tasks: &Tasks,
+        range: std::ops::Range<usize>,
+        check: &NodeCheck,
+        implies: Option<usize>,
+        row: &mut Row,
+        out: &mut dyn Sink,
+    ) -> Result<()> {
+        let mut used = Vec::new();
+        match tasks {
+            Tasks::Starts(ids) => self.match_from(0, check, &ids[range], implies, row, &mut used, out),
+            Tasks::Edges(edges) => {
+                let (rp, np) = &self.plan.pats[0].pat.steps[0];
+                let Some(st) = StepCtx::new(self.env, rp, np, row)? else { return Ok(()) };
+                match rp.length {
+                    Some(len) => self.expand_var(0, 0, &st, len, edges[range].to_vec(), row, &mut used, out),
+                    None => self.expand_edges(0, 0, &st, &edges[range], row, &mut used, out),
+                }
+            }
+        }
     }
 
     /// Whether `row` passes the conjuncts that use no variable of the pattern.
@@ -834,6 +1041,9 @@ impl<'e, 'g> Matcher<'e, 'g> {
         let (rp, np) = &p.steps[step];
         let Some(st) = StepCtx::new(self.env, rp, np, row)? else { return Ok(()) };
         if let Some(len) = rp.length {
+            if self.plan.reach_only {
+                return self.reach_nodes(&st, len, cur, row, out);
+            }
             self.reach_var(pi, step, &st, len, cur, row, used, &[], out)?;
             let first = if len.max == Some(0) { Vec::new() } else { st.edges(self.env.graph, cur, used) };
             return self.expand_var(pi, step, &st, len, first, row, used, out);
@@ -920,6 +1130,75 @@ impl<'e, 'g> Matcher<'e, 'g> {
                     used.pop();
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Breadth-first alternative to [`Matcher::expand_var`] that takes every
+    /// node within reach of `start` once, nearest first. The number of paths
+    /// can grow exponentially with their length; this visits each relationship
+    /// at most twice.
+    fn reach_nodes(
+        &self,
+        st: &StepCtx<'_>,
+        len: VarLength,
+        start: NodeId,
+        row: &mut Row,
+        out: &mut dyn Sink,
+    ) -> Result<()> {
+        let g = self.env.graph;
+        let any = VarLength { min: 0, max: len.max };
+        let mut take = |n: NodeId| self.reach_var(0, 0, st, any, n, row, &mut Vec::new(), &[], out);
+        // The shortest way to any other node repeats no relationship, but going
+        // back to the start could: undirected, over the one just followed. A
+        // real cycle joins two branches of the search tree, so each node keeps
+        // the relationship its branch leaves the start by, and its depth.
+        let mut start_pending = len.min > 0;
+        let mut branches = (start_pending && st.rel.direction == Direction::Both).then(IdMap::default);
+        if !start_pending {
+            take(start)?;
+        }
+        let mut seen = IdSet::default();
+        seen.insert(start);
+        let (mut level, mut next, mut edges) = (vec![start], Vec::new(), Vec::new());
+        let mut depth = 0u32;
+        while !level.is_empty() && len.max.is_none_or(|m| depth < m) {
+            for &cur in &level {
+                edges.clear();
+                st.edges_into(g, cur, &[], st.rel.direction, &mut edges);
+                for &(rel, other) in &edges {
+                    let new = seen.insert(other);
+                    if new {
+                        next.push(other);
+                        take(other)?;
+                    }
+                    if !start_pending {
+                        continue;
+                    }
+                    let closes = match &mut branches {
+                        None => other == start,
+                        Some(branches) => {
+                            let (branch, _) = *branches.get(&cur).unwrap_or(&(rel, 0));
+                            if new {
+                                branches.insert(other, (branch, depth + 1));
+                                false
+                            } else if other == start {
+                                cur == start || branch != rel
+                            } else {
+                                let (theirs, their_depth) = branches[&other];
+                                theirs != branch && len.max.is_none_or(|m| depth + their_depth < m)
+                            }
+                        }
+                    };
+                    if closes {
+                        start_pending = false;
+                        take(start)?;
+                    }
+                }
+            }
+            std::mem::swap(&mut level, &mut next);
+            next.clear();
+            depth += 1;
         }
         Ok(())
     }
