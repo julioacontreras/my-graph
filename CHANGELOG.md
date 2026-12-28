@@ -12,6 +12,14 @@
   by overflowing the call stack. Variable-length relationships (`-[:T*]->`)
   now follow paths of any length, and long chains of operators are evaluated
   without recursion.
+- A damaged record in the middle of the WAL no longer discards the committed
+  transactions after it without a word: opening the database fails with a
+  corruption error and leaves the file unchanged. The same applies to a
+  complete record this version cannot read, such as one written by a newer
+  version. A torn write at the end of the WAL is still discarded, and with
+  `sync_on_commit(false)` everything after the first damaged record is.
+- A crash while a new data directory was being created could leave a WAL that
+  could not be opened, or lose the file after a power failure.
 
 ### Changed
 
