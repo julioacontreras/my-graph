@@ -979,6 +979,11 @@ impl Sink for Counted<'_> {
         self.out.push(row)
     }
 
+    fn push_many(&mut self, row: &Row, n: i64) -> Result<()> {
+        self.rows = self.rows.saturating_add(usize::try_from(n).unwrap_or(usize::MAX));
+        self.out.push_many(row, n)
+    }
+
     fn full(&self) -> bool {
         self.out.full()
     }
@@ -1134,6 +1139,11 @@ impl<'e, 'g> Groups<'e, 'g> {
 
 impl Sink for Groups<'_, '_> {
     fn push(&mut self, row: &Row) -> Result<()> {
+        self.push_many(row, 1)
+    }
+
+    /// With `n` over 1 there is no aggregate but `count(*)`.
+    fn push_many(&mut self, row: &Row, n: i64) -> Result<()> {
         self.key.clear();
         self.key_bytes.clear();
         for (_, e, _) in self.projected.items.iter().filter(|x| !x.2) {
@@ -1155,6 +1165,10 @@ impl Sink for Groups<'_, '_> {
         };
         self.add_to(gi, new, |groups, gi| {
             for (acc, spec) in groups.groups[gi].accs.iter_mut().zip(&groups.projected.aggs) {
+                if spec.arg.is_none() {
+                    acc.count_rows(n)?;
+                    continue;
+                }
                 let v = spec.arg.as_ref().map(|a| groups.env.eval(a, row)).transpose()?;
                 if groups.partial {
                     acc.defer(v)?;
@@ -1260,11 +1274,13 @@ impl Accumulator {
     }
 
     /// `None` is a `count(*)` row.
+    fn count_rows(&mut self, n: i64) -> Result<()> {
+        self.count = self.count.checked_add(n).ok_or_else(matcher::too_many)?;
+        Ok(())
+    }
+
     fn update(&mut self, v: Option<Val>) -> Result<()> {
-        let Some(v) = v else {
-            self.count += 1;
-            return Ok(());
-        };
+        let Some(v) = v else { return self.count_rows(1) };
         if v == Val::Null {
             return Ok(());
         }
@@ -1300,10 +1316,7 @@ impl Accumulator {
     ///
     /// [`absorb`]: Accumulator::absorb
     fn defer(&mut self, v: Option<Val>) -> Result<()> {
-        let Some(v) = v else {
-            self.count += 1;
-            return Ok(());
-        };
+        let Some(v) = v else { return self.count_rows(1) };
         if v == Val::Null || (self.distinct && !self.seen.insert(group_key([&v]))) {
             return Ok(());
         }
@@ -1319,7 +1332,7 @@ impl Accumulator {
 
     /// Adds what `other` gathered with [`Accumulator::defer`] from later rows.
     fn absorb(&mut self, other: Accumulator) -> Result<()> {
-        self.count += other.count;
+        self.count_rows(other.count)?;
         if let Some(v) = other.best {
             self.keep_best(v);
         }

@@ -115,10 +115,11 @@ impl Later<'_> {
 
 fn plan<'e, 'g>(env: &'e Env<'g>, stage: &Stage<'_>, next: Option<&Projection>, sample: &Row) -> Matcher<'e, 'g> {
     let matcher = Matcher::join(env, &stage.matches, sample);
-    match &stage.matches[..] {
+    let matcher = match &stage.matches[..] {
         [(patterns, filter)] if matcher::only_reachability(patterns, *filter, next, sample) => matcher.reach_only(),
         _ => matcher,
-    }
+    };
+    matcher.counting(next, sample)
 }
 
 impl Executor<'_> {
@@ -207,6 +208,11 @@ struct Pass<'s, 'r, 'e, 'g> {
 impl Sink for Pass<'_, '_, '_, '_> {
     fn push(&mut self, row: &Row) -> Result<()> {
         pass(self.links, row, self.out)
+    }
+
+    fn push_many(&mut self, row: &Row, n: i64) -> Result<()> {
+        // only the last stage counts
+        self.out.push_many(row, n)
     }
 
     fn full(&self) -> bool {

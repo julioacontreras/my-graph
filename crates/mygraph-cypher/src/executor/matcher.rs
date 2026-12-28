@@ -33,6 +33,9 @@ use crate::executor::eval::{equals, type_err, Env, RegexCache, Row, Val};
 use crate::executor::paths::{self, Path};
 use crate::limits::Meter;
 
+mod count;
+pub(crate) use count::too_many;
+
 /// What one part of a split search returns, given its environment and a
 /// function that runs the search into a sink.
 pub(crate) type Part<'a, P> = dyn Fn(&Env<'_>, &mut dyn FnMut(&mut dyn Sink) -> Result<()>) -> Result<P> + Sync + 'a;
@@ -69,6 +72,11 @@ pub(crate) type Match<'q> = (&'q [PathPattern], Option<&'q Expr>);
 /// copy: it may hold hidden variables, and it changes after the call.
 pub(crate) trait Sink {
     fn push(&mut self, row: &Row) -> Result<()>;
+
+    /// Receives `n` rows that only differ in variables nobody uses.
+    fn push_many(&mut self, row: &Row, n: i64) -> Result<()> {
+        (0..n).try_for_each(|_| self.push(row))
+    }
 
     /// Whether the sink needs no more rows, so the search can stop.
     fn full(&self) -> bool {
@@ -245,6 +253,7 @@ struct Hint {
 pub(crate) struct Matcher<'e, 'g> {
     env: &'e Env<'g>,
     plan: Arc<Plan>,
+    counter: count::Counter,
 }
 
 /// How to run one MATCH clause, or several in a row. Independent of the thread that runs it.
@@ -259,6 +268,8 @@ pub(crate) struct Plan {
     clauses: usize,
     /// See [`Matcher::reach_only`].
     reach_only: bool,
+    /// The path and step from which matches are only counted.
+    count_from: Option<(usize, usize)>,
 }
 
 /// Whether a MATCH of `patterns` followed by `next` gives the same result when
@@ -435,6 +446,39 @@ fn node_at(p: &PathPattern, i: usize) -> &NodePattern {
     }
 }
 
+/// Splits paths at the inner nodes that other paths use too. The plan can then
+/// follow another path as soon as such a node is bound, which often discards it
+/// before the rest of the path multiplies it.
+fn split_at_shared(patterns: Vec<(usize, PathPattern)>) -> Vec<(usize, PathPattern)> {
+    // each piece makes the search recurse deeper
+    const MAX_STEPS: usize = 100;
+    if patterns.len() < 2 || patterns.iter().map(|(_, p)| p.steps.len()).sum::<usize>() > MAX_STEPS {
+        return patterns;
+    }
+    let shared = |v: &Name, path: usize| {
+        patterns
+            .iter()
+            .enumerate()
+            .any(|(i, (_, p))| i != path && (0..=p.steps.len()).any(|n| node_at(p, n).variable.as_ref() == Some(v)))
+    };
+    let mut out = Vec::with_capacity(patterns.len());
+    for (i, (clause, p)) in patterns.iter().enumerate() {
+        let mut rest = p.clone();
+        let first = out.len();
+        if p.name.is_none() && p.shortest.is_none() {
+            for n in (1..p.steps.len()).rev() {
+                if node_at(p, n).variable.as_ref().is_some_and(|v| shared(v, i)) {
+                    out.push((*clause, suffix(&rest, n)));
+                    rest.steps.truncate(n);
+                }
+            }
+        }
+        out.push((*clause, rest));
+        out[first..].reverse(); // as written
+    }
+    out
+}
+
 /// The path read backwards from node `upto` to the start.
 fn reversed_prefix(p: &PathPattern, upto: usize) -> PathPattern {
     let mut steps = Vec::with_capacity(upto);
@@ -516,12 +560,13 @@ impl<'e, 'g> Matcher<'e, 'g> {
                 (clause, p)
             })
             .collect();
-        let plan = Plan { pats: Vec::new(), pre, conj, hints, clauses: matches.len(), reach_only: false };
-        let mut m = Matcher { env, plan: Arc::new(plan) };
+        let plan =
+            Plan { pats: Vec::new(), pre, conj, hints, clauses: matches.len(), reach_only: false, count_from: None };
+        let mut m = Self::with_plan(env, Arc::new(plan));
         let pats = if inline_props_depend_on(patterns.iter().map(|(_, p)| p), &local) {
             patterns.into_iter().map(|(clause, p)| m.written_order(clause, p)).collect()
         } else {
-            m.plan(patterns, sample, &mut counter)
+            m.plan(split_at_shared(patterns), sample, &mut counter)
         };
         Arc::get_mut(&mut m.plan).expect("not shared yet").pats = pats;
         m
@@ -542,7 +587,7 @@ impl<'e, 'g> Matcher<'e, 'g> {
     }
 
     pub fn with_plan(env: &'e Env<'g>, plan: Arc<Plan>) -> Self {
-        Matcher { env, plan }
+        Matcher { env, plan, counter: count::Counter::default() }
     }
 
     /// A path planned in written order (anchored on its first node).
@@ -697,8 +742,9 @@ impl<'e, 'g> Matcher<'e, 'g> {
         while !remaining.is_empty() {
             // (cost, pattern index, node position). In a tie, a path between
             // two bound nodes goes first: it only discards or repeats what is
-            // bound, while another could multiply it. Then, the written order.
-            let mut best = ((usize::MAX, true), 0, 0);
+            // bound, while another could multiply it. Then the one with fewer
+            // steps, as each can multiply it, and then the written order.
+            let mut best = ((usize::MAX, true, usize::MAX), 0, 0);
             let several = remaining.len() > 1;
             for (pi, (_, p)) in remaining.iter().enumerate() {
                 let len = p.steps.len();
@@ -710,8 +756,8 @@ impl<'e, 'g> Matcher<'e, 'g> {
                     }
                     let rel = Self::first_rel_from(p, i).map_or(usize::MAX, |r| self.rel_cost(r, &bound));
                     let c = self.cost(node_at(p, i), &bound, sample).min(rel);
-                    if (c, open) < best.0 {
-                        best = ((c, open), pi, i);
+                    if (c, open, len) < best.0 {
+                        best = ((c, open, len), pi, i);
                     }
                 }
             }
@@ -786,7 +832,10 @@ impl<'e, 'g> Matcher<'e, 'g> {
         let implies = starts.implies;
         let mut row = row.clone();
         let tasks = match (&starts.ids[..], first.steps.is_empty()) {
-            (&[start], false) if !self.plan.reach_only => {
+            // a single step is counted at once
+            (&[start], false)
+                if !self.plan.reach_only && !(first.steps.len() == 1 && self.plan.count_from.is_some()) =>
+            {
                 if !check.matches(self.env.graph, start)
                     || !self.bind_known(&mut row, &first.start.variable, Val::Node(start), implies)?
                 {
@@ -842,7 +891,7 @@ impl<'e, 'g> Matcher<'e, 'g> {
             let regexes = RegexCache::default(); // not shared: threads would wait for each other
             let meter = Meter::new(budget);
             let env = Env { graph, params, regexes: &regexes, tuning, meter: &meter };
-            let m = Matcher { env: &env, plan: Arc::clone(plan) };
+            let m = Matcher::with_plan(&env, Arc::clone(plan));
             let mut row = row.clone();
             while !failed.load(Ordering::Relaxed) {
                 let i = claimed.fetch_add(1, Ordering::Relaxed);
@@ -1157,6 +1206,12 @@ impl<'e, 'g> Matcher<'e, 'g> {
         used: &mut Used,
         out: &mut dyn Sink,
     ) -> Result<()> {
+        if self.plan.count_from.is_some_and(|from| (pi, step) >= from) {
+            return match self.ways(pi, step, cur, row)? {
+                0 => Ok(()),
+                n => out.push_many(row, n),
+            };
+        }
         let planned = &self.plan.pats[pi];
         let (p, clause) = (&planned.pat, planned.clause);
         let bound = row.len();
@@ -1182,7 +1237,10 @@ impl<'e, 'g> Matcher<'e, 'g> {
             let first = if len.max == Some(0) { Vec::new() } else { st.edges(self.env.graph, cur, &used[clause]) };
             return self.expand_var(pi, step, &st, len, first, row, used, out);
         }
-        let edges = st.edges(self.env.graph, cur, &used[clause]);
+        let edges = match st.bound_node {
+            Some(Val::Node(end)) => st.edges_between(self.env.graph, cur, end, &used[clause]),
+            _ => st.edges(self.env.graph, cur, &used[clause]),
+        };
         self.expand_edges(pi, step, &st, &edges, row, used, out)
     }
 
@@ -1550,6 +1608,31 @@ impl<'a> StepCtx<'a> {
     /// properties, uniqueness), with the node at their other end.
     fn edges(&self, g: &Graph, cur: NodeId, used: &[RelId]) -> Vec<(RelId, NodeId)> {
         self.edges_towards(g, cur, used, self.rel.direction)
+    }
+
+    /// Like [`StepCtx::edges`], only those to node `end`. It looks at the
+    /// shorter of the two adjacency lists; the order is the same.
+    fn edges_between(&self, g: &Graph, cur: NodeId, end: NodeId, used: &[RelId]) -> Vec<(RelId, NodeId)> {
+        let (Some(a), Some(b)) = (g.node(cur), g.node(end)) else { return Vec::new() };
+        let (near, far, outgoing, incoming) = match b.degree() < a.degree() {
+            true => (b, cur, b.incoming(), b.outgoing()),
+            false => (a, end, a.outgoing(), a.incoming()),
+        };
+        self.meter.spend(near.degree());
+        let ok = |a: &&Adjacent| {
+            a.other == far
+                && (self.types.is_empty() || self.types.contains(&a.rel_type))
+                && !used.contains(&a.rel)
+                && self
+                    .rel_props
+                    .as_ref()
+                    .is_none_or(|m| g.relationship(a.rel).is_some_and(|r| props_equal(m, &r.properties)))
+        };
+        let dir = self.rel.direction;
+        let outgoing = outgoing.iter().filter(|_| dir != Direction::Incoming);
+        // a self-loop is already listed among the outgoing relationships
+        let incoming = incoming.iter().filter(|_| dir == Direction::Incoming || (dir == Direction::Both && cur != end));
+        outgoing.chain(incoming).filter(ok).map(|a| (a.rel, end)).collect()
     }
 
     /// Like [`StepCtx::edges`], following `dir` instead of the pattern's direction.

@@ -51,6 +51,12 @@ Upgrade notes:
   more than a few hundred: each row goes through all of them as it is found, in
   several threads if the search is long. A `LIMIT` stops them all. Query 7 of
   LSQB SF0.1 goes from 633 to 110 ms.
+- `count(*)` no longer visits every match when the last steps of a pattern only
+  add to the count: the ways to complete it are counted once per node. Query 1
+  of LSQB SF0.1 goes from 6.6 s to 55 ms.
+- Closing a cycle looks at the shorter of two adjacency lists, and paths that
+  share a node with others are followed in the order that discards most. Query 3
+  of LSQB SF0.1 goes from 3.9 to 0.4 s.
 
 ## 0.6.0
 
