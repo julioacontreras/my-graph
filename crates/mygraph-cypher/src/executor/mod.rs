@@ -662,7 +662,7 @@ impl Executor<'_> {
                 }
             }
         }
-        // newest first: see `remove_adjacent` in the graph
+        // newest first: see `AdjacencyList::remove` in the graph
         for r in rels.into_iter().rev() {
             self.meter.work(1)?;
             if ctx.graph().relationship(r).is_some() {

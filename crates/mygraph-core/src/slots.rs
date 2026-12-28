@@ -63,6 +63,24 @@ impl<T> Slots<T> {
         self.len == 0
     }
 
+    /// Every id, in ascending order. Faster than collecting [`Slots::iter`].
+    pub fn ids(&self) -> Vec<u64> {
+        let mut out = Vec::with_capacity(self.len);
+        for (d, dir) in self.dirs.iter().enumerate() {
+            for (b, block) in dir.iter().flat_map(|dir| dir.iter()).enumerate() {
+                let Some(block) = block else { continue };
+                let first = ((d * FANOUT + b) * BLOCK) as u64;
+                if block.used == BLOCK {
+                    out.extend(first..first + BLOCK as u64);
+                } else {
+                    let used = block.items.iter().enumerate().filter(|(_, item)| item.is_some());
+                    out.extend(used.map(|(i, _)| first + i as u64));
+                }
+            }
+        }
+        out
+    }
+
     /// Every id with its value, in ascending order.
     pub fn iter(&self) -> impl Iterator<Item = (u64, &T)> + '_ {
         let dirs = self.dirs.iter().enumerate().filter_map(|(d, dir)| Some((d, dir.as_ref()?)));
@@ -202,6 +220,7 @@ mod tests {
 
     fn same(slots: &Slots<u64>, bits: &IdBits, model: &BTreeMap<u64, u64>) {
         assert!(slots.iter().map(|(id, v)| (id, *v)).eq(model.iter().map(|(id, v)| (*id, *v))));
+        assert!(slots.ids().iter().eq(model.keys()));
         assert!(bits.iter().eq(model.keys().copied()));
         assert!(bits.to_vec().iter().eq(model.keys()));
     }

@@ -137,7 +137,14 @@ fn automatic_checkpoint_truncates_wal() {
     for i in 0..50 {
         db.execute("CREATE (:User {name: $n})", params! { "n" => format!("user{i}") }).unwrap();
     }
-    assert!(fs::metadata(dir.path().join("wal.log")).unwrap().len() < 1024);
+    // checkpoints run in the background
+    let small = || fs::metadata(dir.path().join("wal.log")).unwrap().len() < 1024;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !(small() && dir.path().join("snapshot.dat").exists()) {
+        assert!(std::time::Instant::now() < deadline, "no checkpoint");
+        db.execute("MATCH (u:User {name: 'user0'}) SET u.v = 1", params! {}).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     drop(db);
     let db = Database::open(dir.path()).unwrap();
     assert_eq!(db.execute("MATCH (u:User) RETURN count(u)", params! {}).unwrap().rows[0][0], Value::from(50));

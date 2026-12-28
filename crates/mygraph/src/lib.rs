@@ -11,24 +11,33 @@
 //! ```
 //!
 //! Concurrency: a [`Database`] is `Send + Sync`. Scripts made only of
-//! read-only queries (no CREATE, MERGE, SET, REMOVE or DELETE) run concurrently, each
-//! seeing a consistent graph; anything else runs alone. An explicit
-//! [`Transaction`] holds exclusive access until it is committed or rolled
-//! back. MVCC is planned for a later phase.
+//! read-only queries (no CREATE, MERGE, SET, REMOVE or DELETE) see the database
+//! as it was when they started, and do not wait for writes, long or short
+//! (except for one that takes less than a millisecond). Writes run one at a
+//! time. An explicit [`Transaction`] makes other writes wait until it is
+//! committed or rolled back, and nobody sees its changes before that.
 
 mod config;
 mod result;
+mod shared;
 
-use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use mygraph_core::{Catalog, Change, ConstraintKind, Journal, Op, WriteContext, DEFAULT_DATABASE, DEFAULT_SCHEMA};
-use mygraph_cypher::{AdminCommand, ExecResult, IndexTarget, Query, Statement};
+use mygraph_cypher::{AdminCommand, ExecResult, IndexTarget, Limits, Query, Statement};
 
 /// Whether a parsed script only reads, so it can share the database.
 fn read_only(statements: &[Statement]) -> bool {
     statements.iter().all(|s| matches!(s, Statement::Query(q) if q.is_read_only()))
 }
+
+/// Whether a parsed script can change the database or schema of its session.
+fn moves_session(statements: &[Statement]) -> bool {
+    use AdminCommand::{DropDatabase, UseDatabase, UseSchema};
+    statements.iter().any(|s| matches!(s, Statement::Admin(UseDatabase(_) | UseSchema(_) | DropDatabase { .. })))
+}
 use mygraph_storage::{RecoveryInfo, Store, StoreConfig};
+use shared::{Base, Commit, Shared, Writer};
 
 pub use config::Config;
 #[doc(hidden)]
@@ -53,7 +62,7 @@ macro_rules! params {
 
 /// An open MyGraph instance (all of its databases).
 pub struct Database {
-    inner: RwLock<Inner>,
+    shared: Arc<Shared>,
     /// The session used by [`Database::execute`] and friends.
     default_session: Mutex<SessionState>,
 }
@@ -71,10 +80,14 @@ impl Default for SessionState {
     }
 }
 
-struct Inner {
-    catalog: Catalog,
-    store: Option<Store>,
-    config: Config,
+/// A catalog that a write may change.
+struct Work<'a> {
+    catalog: &'a mut Catalog,
+    store: Option<&'a mut Store>,
+    config: &'a Config,
+    limits: Limits,
+    /// Others see the changes as soon as it ends, so they must be on disk.
+    in_place: bool,
 }
 
 impl Database {
@@ -95,21 +108,9 @@ impl Database {
 
     fn from_parts(catalog: Catalog, store: Option<Store>, config: Config) -> Self {
         Database {
-            inner: RwLock::new(Inner { catalog, store, config }),
+            shared: Arc::new(Shared::new(catalog, store, config)),
             default_session: Mutex::new(SessionState::default()),
         }
-    }
-
-    /// Exclusive access, for anything that may write.
-    fn lock(&self) -> RwLockWriteGuard<'_, Inner> {
-        // A panic while holding the lock cannot leave a half-applied statement
-        // committed: changes are only persisted after a statement succeeds.
-        self.inner.write().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Shared access, for read-only scripts.
-    fn read(&self) -> RwLockReadGuard<'_, Inner> {
-        self.inner.read().unwrap_or_else(|e| e.into_inner())
     }
 
     fn default_session(&self) -> MutexGuard<'_, SessionState> {
@@ -135,7 +136,10 @@ impl Database {
             let session = self.default_session().clone();
             return self.read_script(&session, &statements, &params);
         }
-        let mut session = self.default_session();
+        if moves_session(&statements) {
+            return self.write_script(&mut self.default_session(), &statements, &params);
+        }
+        let mut session = self.default_session().clone();
         self.write_script(&mut session, &statements, &params)
     }
 
@@ -147,33 +151,82 @@ impl Database {
         self.write_script(session, &statements, params)
     }
 
-    /// Runs a script of read-only queries with shared access.
+    /// Runs a script of read-only queries on the database as it is now.
     fn read_script(&self, session: &SessionState, statements: &[Statement], params: &Params) -> Result<QueryResult> {
-        let inner = self.read();
+        let catalog = self.shared.snapshot();
+        let config = &self.shared.config;
         let mut result = QueryResult::default();
         for stmt in statements {
             let Statement::Query(q) = stmt else { unreachable!("checked by read_only") };
-            result = inner.read_query(session, q, params)?.into();
+            let graph = &catalog.database(&session.database)?.schema(&session.schema)?.graph;
+            graph.set_path_cache_capacity(config.path_cache_entries);
+            result = mygraph_cypher::execute_read(q, graph, params, &config.tuning, &config.limits)?.into();
         }
         Ok(result)
     }
 
-    /// Runs a script that may write, with exclusive access.
+    /// Runs a script that may write, with no other write in between. It
+    /// returns once everything it did is on disk.
     fn write_script(
         &self,
         session: &mut SessionState,
         statements: &[Statement],
         params: &Params,
     ) -> Result<QueryResult> {
-        let mut result = QueryResult::default();
-        let mut inner = self.lock();
-        for stmt in statements {
-            let r = inner.run_statement(session, stmt, params)?;
-            let stats = std::mem::take(&mut result.stats);
-            result = r;
-            result.stats += &stats;
+        let mut last = Commit::default();
+        let mut run = || {
+            let mut writer = self.shared.writer();
+            let mut result = QueryResult::default();
+            for stmt in statements {
+                let (r, commit) = self.write_statement(&mut writer, session, stmt, params)?;
+                last = commit;
+                let stats = std::mem::take(&mut result.stats);
+                result = r;
+                result.stats += &stats;
+            }
+            Ok(result)
+        };
+        let result = run();
+        // the statements before one that fails are kept
+        self.shared.wait(last)?;
+        result
+    }
+
+    fn write_statement(
+        &self,
+        writer: &mut Writer<'_>,
+        session: &mut SessionState,
+        stmt: &Statement,
+        params: &Params,
+    ) -> Result<(QueryResult, Commit)> {
+        let config = &self.shared.config;
+        if let Statement::Query(_) = stmt {
+            let in_place = self.shared.in_place(writer, |catalog, store, limits| {
+                let ids = catalog.database(&session.database).ok()?.ids.clone();
+                let mut work = Work { catalog, store, config, limits, in_place: true };
+                match work.run_statement(session, stmt, params) {
+                    Err(MyGraphError::LimitExceeded(_)) => {
+                        // it was undone: the copy gives out the same ids
+                        catalog.database_mut(&session.database).ok()?.ids = ids;
+                        None
+                    }
+                    result => Some(result),
+                }
+            });
+            if let Some(result) = in_place {
+                return Ok((result?, self.shared.ended_in_place(writer)));
+            }
         }
-        Ok(result)
+        let mut base = self.shared.begin(writer)?;
+        let mut work = Work {
+            catalog: &mut base.catalog,
+            store: writer.as_mut(),
+            config,
+            limits: config.limits.clone(),
+            in_place: false,
+        };
+        let result = work.run_statement(session, stmt, params)?;
+        Ok((result, self.shared.end(writer, base)?))
     }
 
     /// Starts an explicit transaction on the current database and schema.
@@ -184,15 +237,18 @@ impl Database {
     }
 
     fn begin_in_session(&self, session: &SessionState) -> Result<Transaction<'_>> {
-        let inner = self.lock();
+        let mut writer = self.shared.writer();
+        let base = self.shared.begin(&mut writer)?;
         let (database, schema) = (session.database.clone(), session.schema.clone());
-        inner.catalog.database(&database)?.schema(&schema)?;
-        Ok(Transaction { inner, journal: Journal::default(), database, schema, finished: false })
+        base.catalog.database(&database)?.schema(&schema)?;
+        Ok(Transaction { shared: &self.shared, writer, base, journal: Journal::default(), database, schema })
     }
 
-    /// Writes a snapshot and truncates the WAL. No-op for in-memory instances.
+    /// Writes a snapshot and empties the WAL. No-op for in-memory instances.
+    /// Reads and writes go on meanwhile. It also happens on its own, in the
+    /// background, as the WAL grows.
     pub fn checkpoint(&self) -> Result<()> {
-        self.lock().checkpoint()
+        self.shared.checkpoint()
     }
 
     /// The database that statements currently run against.
@@ -207,14 +263,15 @@ impl Database {
 
     /// What happened during recovery when the instance was opened.
     pub fn recovery_info(&self) -> Option<RecoveryInfo> {
-        self.read().store.as_ref().map(|s| s.recovery_info().clone())
+        self.shared.recovery.clone()
     }
 }
 
 impl Drop for Database {
     fn drop(&mut self) {
         // Best effort: a failed checkpoint loses nothing, the WAL is still there.
-        let _ = self.lock().checkpoint();
+        self.shared.finish_background();
+        let _ = self.shared.checkpoint();
     }
 }
 
@@ -222,14 +279,7 @@ fn empty_result() -> QueryResult {
     QueryResult::default()
 }
 
-impl Inner {
-    /// Runs a read-only query with shared access: nothing to journal or persist.
-    fn read_query(&self, session: &SessionState, q: &Query, params: &Params) -> Result<ExecResult> {
-        let graph = &self.catalog.database(&session.database)?.schema(&session.schema)?.graph;
-        graph.set_path_cache_capacity(self.config.path_cache_entries);
-        mygraph_cypher::execute_read(q, graph, params, &self.config.tuning, &self.config.limits)
-    }
-
+impl Work<'_> {
     fn run_statement(&mut self, session: &mut SessionState, stmt: &Statement, params: &Params) -> Result<QueryResult> {
         match stmt {
             Statement::Admin(cmd) => self.run_admin(session, cmd),
@@ -265,7 +315,7 @@ impl Inner {
         let (graph, ids) = self.catalog.database_mut(db)?.write_parts(schema)?;
         graph.set_path_cache_capacity(self.config.path_cache_entries);
         let mut ctx = WriteContext::new(graph, ids, journal);
-        let result = mygraph_cypher::execute(q, &mut ctx, params, &self.config.tuning, &self.config.limits)?;
+        let result = mygraph_cypher::execute(q, &mut ctx, params, &self.config.tuning, &self.limits)?;
         // Constraints are checked once the whole statement has run; the caller
         // rolls the statement back if this fails.
         graph.check_constraints(&journal.changes()[mark..])?;
@@ -277,8 +327,8 @@ impl Inner {
         journal.rollback_to(graph, mark)
     }
 
-    /// Makes a journal durable. If the WAL write fails, the in-memory changes
-    /// are rolled back so memory never runs ahead of disk.
+    /// Records a journal in the WAL. If that fails, the changes are undone so
+    /// memory never runs ahead of disk.
     fn persist(&mut self, db: &str, schema: &str, journal: Journal) -> Result<()> {
         if journal.is_empty() {
             return Ok(());
@@ -289,39 +339,24 @@ impl Inner {
         let (redo, undo) = journal.into_parts();
         let ops =
             redo.into_iter().map(|change| Op::Graph { database: db.into(), schema: schema.into(), change }).collect();
-        if let Err(e) = store.commit(ops) {
+        let recorded = if self.in_place { store.commit(ops) } else { store.append(ops) };
+        if let Err(e) = recorded {
             let (graph, _) = self.catalog.database_mut(db)?.write_parts(schema)?;
             for change in undo.iter().rev() {
                 graph.apply(change)?;
             }
             return Err(e);
         }
-        self.maybe_checkpoint()
-    }
-
-    fn maybe_checkpoint(&mut self) -> Result<()> {
-        let due = self.store.as_ref().is_some_and(|s| s.wal_size() >= self.config.checkpoint_at(s.snapshot_size()));
-        if due {
-            self.checkpoint()?;
-        }
         Ok(())
-    }
-
-    fn checkpoint(&mut self) -> Result<()> {
-        match self.store.as_mut() {
-            Some(store) => store.checkpoint(&self.catalog),
-            None => Ok(()),
-        }
     }
 
     /// Validates, logs, then applies a catalog operation.
     fn apply_logged(&mut self, op: Op) -> Result<()> {
         self.catalog.validate(&op)?;
         if let Some(store) = self.store.as_mut() {
-            store.commit(vec![op.clone()])?;
+            store.append(vec![op.clone()])?;
         }
-        self.catalog.apply(&op)?;
-        self.maybe_checkpoint()
+        self.catalog.apply(&op)
     }
 
     /// Applies one schema-level change (index DDL) in its own transaction.
@@ -567,14 +602,22 @@ impl<'db> Session<'db> {
 /// undone, earlier statements are kept. `commit` makes everything durable;
 /// `rollback` (or dropping the transaction) undoes everything.
 pub struct Transaction<'db> {
-    inner: RwLockWriteGuard<'db, Inner>,
+    shared: &'db Arc<Shared>,
+    writer: Writer<'db>,
+    /// The copy it works on. Dropping it is all a rollback needs.
+    base: Base,
     journal: Journal,
     database: String,
     schema: String,
-    finished: bool,
 }
 
 impl Transaction<'_> {
+    fn work(&mut self) -> (Work<'_>, &mut Journal) {
+        let config = &self.shared.config;
+        let (catalog, store) = (&mut self.base.catalog, self.writer.as_mut());
+        (Work { catalog, store, config, limits: config.limits.clone(), in_place: false }, &mut self.journal)
+    }
+
     pub fn execute(&mut self, query: &str, params: Params) -> Result<QueryResult> {
         let statements = mygraph_cypher::parse(query)?;
         if statements.iter().any(|s| !matches!(s, Statement::Query(_))) {
@@ -585,15 +628,17 @@ impl Transaction<'_> {
         let mut result = QueryResult::default();
         for stmt in &statements {
             let Statement::Query(q) = stmt else { unreachable!() };
-            let mark = self.journal.mark();
-            match self.inner.execute_in(&self.database, &self.schema, q, &params, &mut self.journal) {
+            let (db, schema) = (self.database.clone(), self.schema.clone());
+            let (mut work, journal) = self.work();
+            let mark = journal.mark();
+            match work.execute_in(&db, &schema, q, &params, journal) {
                 Ok(r) => {
                     let stats = std::mem::take(&mut result.stats);
                     result = r.into();
                     result.stats += &stats;
                 }
                 Err(e) => {
-                    self.inner.rollback_to(&self.database, &self.schema, &mut self.journal, mark)?;
+                    work.rollback_to(&db, &schema, journal, mark)?;
                     return Err(e);
                 }
             }
@@ -601,58 +646,222 @@ impl Transaction<'_> {
         Ok(result)
     }
 
+    /// Returns once the changes are on disk. If it fails, none is kept.
     pub fn commit(mut self) -> Result<()> {
-        self.finished = true;
         let journal = std::mem::take(&mut self.journal);
         let (db, schema) = (self.database.clone(), self.schema.clone());
-        self.inner.persist(&db, &schema, journal)
+        self.work().0.persist(&db, &schema, journal)?;
+        let Transaction { shared, writer, base, .. } = self;
+        let commit = shared.end(&writer, base)?;
+        drop(writer); // others can write while this waits for the disk
+        shared.wait(commit)
     }
 
-    pub fn rollback(mut self) -> Result<()> {
-        self.finished = true;
-        self.undo_all()
-    }
-
-    fn undo_all(&mut self) -> Result<()> {
-        let mut journal = std::mem::take(&mut self.journal);
-        let (db, schema) = (self.database.clone(), self.schema.clone());
-        self.inner.rollback_to(&db, &schema, &mut journal, 0)
-    }
-}
-
-impl Drop for Transaction<'_> {
-    fn drop(&mut self) {
-        if !self.finished {
-            let _ = self.undo_all();
-        }
+    /// Discards the changes, like dropping the transaction.
+    pub fn rollback(self) -> Result<()> {
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
     use std::sync::mpsc;
     use std::time::Duration;
 
     use super::*;
 
-    #[test]
-    fn reads_share_the_database_and_writes_wait() {
-        let db = Database::in_memory().unwrap();
-        db.execute("CREATE (:N {i: 1})", params! {}).unwrap();
-        let db = &db;
-        let held = db.read(); // as if a long read-only query were running
+    fn count(db: &Database) -> i64 {
+        match db.execute("MATCH (n:N) RETURN count(n)", params! {}).unwrap().rows[0][0] {
+            Value::Integer(n) => n,
+            _ => unreachable!(),
+        }
+    }
+
+    /// Runs `f` in another thread and fails if it takes too long.
+    fn without_waiting<T: Send>(what: &str, f: impl FnOnce() -> T + Send) -> T {
         std::thread::scope(|s| {
             let (tx, rx) = mpsc::channel();
-            s.spawn(move || tx.send(db.execute("MATCH (n:N) RETURN n.i", params! {}).map(|r| r.rows.len())).unwrap());
-            let read = rx.recv_timeout(Duration::from_secs(10)).expect("a read must not wait for another read");
-            assert_eq!(read.unwrap(), 1);
+            s.spawn(move || tx.send(f()).unwrap());
+            rx.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| panic!("{what} must not wait"))
+        })
+    }
 
-            let (tx, rx) = mpsc::channel();
-            s.spawn(move || tx.send(db.execute("CREATE (:N {i: 2})", params! {}).is_ok()).unwrap());
-            assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "a write must wait for readers");
-            drop(held);
-            assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap());
+    #[test]
+    fn reads_and_writes_do_not_wait_for_each_other() {
+        let db = Database::in_memory().unwrap();
+        db.execute("CREATE (:N {i: 1})", params! {}).unwrap();
+        let held = db.shared.snapshot(); // as if a long read-only query were running
+        without_waiting("a write", || db.execute("CREATE (:N {i: 2})", params! {}).unwrap());
+        assert_eq!(count(&db), 2);
+        let graph = &held.database("default").unwrap().schema("public").unwrap().graph;
+        assert_eq!(graph.node_count(), 1, "the long query does not see it");
+
+        let mut tx = db.begin_transaction().unwrap();
+        tx.execute("CREATE (:N {i: 3})", params! {}).unwrap();
+        assert_eq!(without_waiting("a read", || count(&db)), 2, "not committed yet");
+        tx.commit().unwrap();
+        assert_eq!(count(&db), 3);
+        let mut tx = db.begin_transaction().unwrap();
+        tx.execute("MATCH (n:N) DELETE n", params! {}).unwrap();
+        drop(tx);
+        assert_eq!(count(&db), 3);
+    }
+
+    /// A write that is not brief starts again on a copy, with the same result.
+    #[test]
+    fn long_writes_start_again_on_a_copy() {
+        let db = Database::in_memory().unwrap();
+        db.execute("CREATE (:N {i: -1})", params! {}).unwrap();
+        let before = Arc::as_ptr(&db.shared.snapshot());
+        db.execute("MATCH (n:N) SET n.v = 1", params! {}).unwrap();
+        assert_eq!(Arc::as_ptr(&db.shared.snapshot()), before, "a brief one changes it in place");
+        let r = db.execute("UNWIND range(0, 49999) AS i CREATE (n:N {i: i}) RETURN max(id(n))", params! {}).unwrap();
+        assert_ne!(Arc::as_ptr(&db.shared.snapshot()), before);
+        assert_eq!((r.stats.nodes_created, count(&db)), (50_000, 50_001));
+        assert_eq!(r.rows[0][0], Value::from(50_000), "no id is skipped");
+        // the user's own limits still apply, and everything is undone
+        let config = Config::default().query_max_rows(100);
+        let db = Database::open(config).unwrap();
+        let e = db.execute("UNWIND range(0, 4999) AS i CREATE (:N {i: i})", params! {}).unwrap_err();
+        assert!(matches!(e, MyGraphError::LimitExceeded(_)) && count(&db) == 0);
+    }
+
+    #[test]
+    fn commits_share_a_sync_and_survive() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let syncs = || db.shared.syncs.load(Ordering::SeqCst);
+        // several statements of one script need one
+        db.execute("CREATE (:N); CREATE (:N); CREATE (:N)", params! {}).unwrap();
+        count(&db);
+        db.execute("CREATE (:N); CREATE (:N); CREATE (:N)", params! {}).unwrap();
+        assert_eq!((count(&db), syncs()), (6, 1));
+        let threads = 8;
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    for _ in 0..50 {
+                        let before = count(&db);
+                        db.execute("CREATE (:N)", params! {}).unwrap();
+                        assert!(count(&db) > before, "a commit is visible once it returns");
+                    }
+                });
+            }
         });
-        assert_eq!(db.execute("MATCH (n:N) RETURN n", params! {}).unwrap().rows.len(), 2);
+        assert_eq!(count(&db), 6 + threads * 50);
+        assert!(syncs() <= 1 + threads as usize * 50);
+        let copy = crash(&db, &dir);
+        assert_eq!(count(&Database::open(copy.path()).unwrap()), 6 + threads * 50);
+    }
+
+    /// The files as a crash now would leave them.
+    fn crash(db: &Database, dir: &tempfile::TempDir) -> tempfile::TempDir {
+        db.shared.finish_background();
+        let to = tempfile::tempdir().unwrap();
+        for entry in std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap()) {
+            if entry.file_name() != "LOCK" {
+                std::fs::copy(entry.path(), to.path().join(entry.file_name())).unwrap();
+            }
+        }
+        to
+    }
+
+    #[test]
+    fn a_failed_sync_goes_back_to_what_is_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        db.execute("CREATE (:N {i: 1})", params! {}).unwrap();
+        let fail = |n| {
+            count(&db); // after a read, writes use a copy
+            db.shared.fail_syncs.store(n, Ordering::SeqCst);
+        };
+
+        fail(1);
+        assert!(matches!(db.execute("CREATE (:N {i: 2})", params! {}), Err(MyGraphError::Storage(_))));
+        assert_eq!(count(&db), 1);
+        db.execute("CREATE (:N {i: 3})", params! {}).unwrap();
+        fail(1);
+        let mut tx = db.begin_transaction().unwrap();
+        tx.execute("CREATE (:N {i: 4})", params! {}).unwrap();
+        assert!(tx.commit().is_err());
+        assert_eq!(count(&db), 2);
+
+        // a transaction that began from a commit that is then lost
+        let commit = {
+            let mut writer = db.shared.writer();
+            let session = &mut SessionState::default();
+            let stmt = &mygraph_cypher::parse("CREATE (:N {i: 5})").unwrap()[0];
+            db.write_statement(&mut writer, session, stmt, &params! {}).unwrap().1
+        };
+        assert_eq!(count(&db), 2, "not on disk, so nobody sees it");
+        let mut tx = db.begin_transaction().unwrap();
+        let r = tx.execute("MATCH (n:N) RETURN count(n)", params! {}).unwrap();
+        assert_eq!(r.rows[0][0], Value::from(3), "but the next write starts from it");
+        tx.execute("CREATE (:N {i: 6})", params! {}).unwrap();
+        fail(1);
+        assert!(db.shared.wait(commit).is_err());
+        assert!(tx.commit().is_err());
+        assert_eq!(count(&db), 2);
+
+        // many threads: those that succeed are on disk, and only those
+        fail(5);
+        let kept = std::sync::atomic::AtomicI64::new(2);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..20 {
+                        if db.execute("CREATE (:N {i: 7})", params! {}).is_ok() {
+                            kept.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                });
+            }
+        });
+        let kept = kept.into_inner();
+        assert!(kept < 162 && count(&db) == kept, "{kept}");
+        assert_eq!(count(&Database::open(crash(&db, &dir).path()).unwrap()), kept);
+        db.checkpoint().unwrap();
+        drop(db);
+        assert_eq!(count(&Database::open(dir.path()).unwrap()), kept);
+    }
+
+    /// Commits, transactions and checkpoints at the same time, with and
+    /// without an fsync per commit. A crash at any moment keeps every commit
+    /// that had returned.
+    #[test]
+    fn checkpoints_run_next_to_everything_else() {
+        for sync in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = || Config::default().sync_on_commit(sync).checkpoint_wal_bytes(2_000);
+            let db = Database::open(config().storage_path(dir.path())).unwrap();
+            std::thread::scope(|s| {
+                let writers: Vec<_> = (0..4)
+                    .map(|t| {
+                        let db = &db;
+                        s.spawn(move || {
+                            for i in 0..100 {
+                                if i % 10 == 0 {
+                                    let mut tx = db.begin_transaction().unwrap();
+                                    tx.execute("CREATE (:N {t: $t})", params! { "t" => t }).unwrap();
+                                    tx.commit().unwrap();
+                                } else {
+                                    db.execute("CREATE (:N {t: $t})", params! { "t" => t }).unwrap();
+                                }
+                            }
+                        })
+                    })
+                    .collect();
+                while writers.iter().any(|w| !w.is_finished()) {
+                    let _ = db.checkpoint();
+                    count(&db);
+                }
+            });
+            assert_eq!(count(&db), 400);
+            assert_eq!(count(&Database::open(config().storage_path(crash(&db, &dir).path())).unwrap()), 400);
+            drop(db);
+            assert!(!dir.path().join("wal.prev.log").exists());
+            assert_eq!(count(&Database::open(dir.path()).unwrap()), 400);
+        }
     }
 }

@@ -689,7 +689,7 @@ impl Graph {
 
     /// The id of every node, in ascending order.
     pub fn node_ids(&self) -> Vec<NodeId> {
-        self.nodes.iter().map(|(id, _)| id).collect()
+        self.nodes.ids()
     }
 
     /// Every relationship with its id, in id order (replaying them in this

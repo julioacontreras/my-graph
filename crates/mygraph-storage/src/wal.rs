@@ -12,6 +12,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 use mygraph_core::{MyGraphError, Op, Result};
 
@@ -31,9 +32,8 @@ pub struct WalRecord {
 }
 
 pub struct Wal {
-    file: File,
+    file: Arc<File>,
     size: u64,
-    sync: bool,
     truncated_bytes: u64,
 }
 
@@ -68,7 +68,7 @@ impl Wal {
             file.seek(SeekFrom::Start(0))?;
             file.write_all(&header())?;
             file.sync_all()?;
-            return Ok(Wal { file, size: HEADER_LEN, sync, truncated_bytes: 0 });
+            return Ok(Wal { file: Arc::new(file), size: HEADER_LEN, truncated_bytes: 0 });
         }
         if start.len() < HEADER_LEN as usize || &start[..8] != MAGIC {
             return Err(MyGraphError::Corruption("WAL: bad header".into()));
@@ -105,10 +105,35 @@ impl Wal {
             file.set_len(pos)?;
             file.sync_all()?;
         }
-        Ok(Wal { file, size: pos, sync, truncated_bytes })
+        Ok(Wal { file: Arc::new(file), size: pos, truncated_bytes })
     }
 
-    /// Appends a record and, if configured, fsyncs before returning.
+    /// Gives `replay` every record of a WAL that is no longer written to. All
+    /// of it was synced, so anything invalid is corruption.
+    pub fn read(path: &Path, replay: &mut dyn FnMut(WalRecord) -> Result<()>) -> Result<()> {
+        let mut file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        let mut start = Vec::new();
+        (&mut file).take(HEADER_LEN).read_to_end(&mut start)?;
+        if start != header() {
+            return Err(MyGraphError::Corruption("WAL: bad header".into()));
+        }
+        let mut pos = HEADER_LEN;
+        let mut reader = BufReader::with_capacity(1 << 20, file);
+        while let Some(payload) = read_payload(&mut reader, file_len - pos)? {
+            replay(decode_record(&payload, pos)?)?;
+            pos += (RECORD_HEADER_LEN + payload.len()) as u64;
+        }
+        if pos < file_len {
+            return Err(MyGraphError::Corruption(format!(
+                "WAL: damaged record at byte {pos} of {}; the file was not changed",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Appends a record. It is durable once [`Wal::file`] is synced.
     pub fn append(&mut self, rec: &WalRecord) -> Result<()> {
         let mut payload = Encoder::default();
         payload.u64(rec.lsn);
@@ -124,11 +149,8 @@ impl Wal {
         frame.extend_from_slice(&payload.buf);
 
         let result = (|| -> Result<()> {
-            self.file.seek(SeekFrom::Start(self.size))?;
-            self.file.write_all(&frame)?;
-            if self.sync {
-                self.file.sync_data()?;
-            }
+            (&*self.file).seek(SeekFrom::Start(self.size))?;
+            (&*self.file).write_all(&frame)?;
             Ok(())
         })();
         match result {
@@ -144,12 +166,30 @@ impl Wal {
         }
     }
 
-    /// Discards all records (after a checkpoint has persisted them).
-    pub fn reset(&mut self) -> Result<()> {
-        self.file.set_len(HEADER_LEN)?;
+    /// Discards the records from byte `size` on.
+    pub fn truncate(&mut self, size: u64) -> Result<()> {
+        self.file.set_len(size)?;
         self.file.sync_all()?;
-        self.size = HEADER_LEN;
+        self.size = size;
         Ok(())
+    }
+
+    /// The file, to sync it while more records are written.
+    pub fn file(&self) -> &Arc<File> {
+        &self.file
+    }
+
+    /// Whether there is no record.
+    pub fn is_empty(&self) -> bool {
+        self.size == HEADER_LEN
+    }
+
+    /// Creates an empty WAL at `path`, already durable.
+    pub fn create(path: &Path) -> Result<Wal> {
+        let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path)?;
+        file.write_all(&header())?;
+        file.sync_all()?;
+        Ok(Wal { file: Arc::new(file), size: HEADER_LEN, truncated_bytes: 0 })
     }
 
     pub fn size(&self) -> u64 {

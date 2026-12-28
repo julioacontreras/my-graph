@@ -1,5 +1,5 @@
-//! Read-only scripts share the database; writers run alone. Readers running
-//! next to a writer must never see a statement half applied.
+//! Reads see the database as it was when they started; writes run one at a
+//! time. Readers next to a writer must never see a statement half applied.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -100,7 +100,7 @@ fn readers_do_not_wait_for_each_other() {
 }
 
 #[test]
-fn mixed_scripts_take_the_exclusive_path() {
+fn mixed_scripts_see_their_own_writes() {
     let db = Database::in_memory().unwrap();
     let r = db.execute("CREATE (:A {x: 1}); MATCH (a:A) RETURN a.x AS x", params! {}).unwrap();
     assert_eq!(r.rows, vec![vec![Value::Integer(1)]]);

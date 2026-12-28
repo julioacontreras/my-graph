@@ -7,10 +7,16 @@
 //! <data dir>/
 //! ├── LOCK           exclusive lock held while the instance is open
 //! ├── snapshot.dat   last checkpoint (versioned, CRC32-protected)
+//! ├── wal.prev.log   only while a checkpoint is being written: the
+//! │                  transactions it will include
 //! └── wal.log        committed transactions since that checkpoint
 //! ```
 //!
-//! Recovery = load snapshot, then replay WAL records with LSN > snapshot LSN.
+//! A checkpoint moves the WAL aside and starts another, so transactions go on
+//! while the snapshot is written; then it deletes the old one.
+//!
+//! Recovery = load snapshot, then replay the records of both with LSN >
+//! snapshot LSN.
 //! The page-based store with buffer pool (spec §6) replaces this in Phase 3;
 //! the `Store` API is meant to survive that change.
 
@@ -20,6 +26,7 @@ pub mod wal;
 
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use mygraph_core::{Catalog, MyGraphError, Op, Result};
 
@@ -46,9 +53,52 @@ pub struct RecoveryInfo {
     pub truncated_wal_bytes: u64,
 }
 
+/// How far the WAL goes: its last record and its size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Position {
+    pub lsn: u64,
+    size: u64,
+}
+
+/// A checkpoint in progress, see [`Store::begin_checkpoint`].
+#[must_use]
+pub struct Checkpoint {
+    root: PathBuf,
+    lsn: u64,
+}
+
+impl Checkpoint {
+    /// Writes the snapshot of `catalog`, which must be as it was when the
+    /// checkpoint began, and deletes the records it includes. Needs no access
+    /// to the store. After an error everything is still on disk, and the next
+    /// checkpoint includes it. Returns the bytes of the snapshot.
+    pub fn write(self, catalog: &Catalog) -> Result<u64> {
+        snapshot::write(&self.root.join(SNAPSHOT), catalog, self.lsn)?;
+        remove_if_there(&self.root.join(PREVIOUS_WAL))?;
+        snapshot::sync_dir(&self.root)?;
+        Ok(snapshot_size(&self.root))
+    }
+}
+
+const SNAPSHOT: &str = "snapshot.dat";
+const WAL: &str = "wal.log";
+const PREVIOUS_WAL: &str = "wal.prev.log";
+/// The next WAL, before it takes its name.
+const NEW_WAL: &str = "wal.new.log";
+
+fn remove_if_there(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
 pub struct Store {
     root: PathBuf,
     wal: Wal,
+    sync_on_commit: bool,
+    /// The WAL could not be given its name back: nothing more can be recorded.
+    lost: bool,
     last_lsn: u64,
     snapshot_size: u64,
     recovery: RecoveryInfo,
@@ -57,7 +107,7 @@ pub struct Store {
 
 /// Only used to decide when to write the next one, so an error is no problem.
 fn snapshot_size(root: &Path) -> u64 {
-    fs::metadata(root.join("snapshot.dat")).map_or(0, |m| m.len())
+    fs::metadata(root.join(SNAPSHOT)).map_or(0, |m| m.len())
 }
 
 impl Store {
@@ -69,11 +119,10 @@ impl Store {
             MyGraphError::Storage(format!("data directory {} is in use by another MyGraph instance", root.display()))
         })?;
 
-        let (mut catalog, snapshot_lsn) =
-            snapshot::read(&root.join("snapshot.dat"))?.unwrap_or_else(|| (Catalog::new(), 0));
+        let (mut catalog, snapshot_lsn) = snapshot::read(&root.join(SNAPSHOT))?.unwrap_or_else(|| (Catalog::new(), 0));
         let mut last_lsn = snapshot_lsn;
         let mut replayed = 0;
-        let wal = Wal::open(&root.join("wal.log"), config.sync_on_commit, snapshot_lsn, &mut |rec| {
+        let mut replay = |rec: WalRecord| {
             if rec.lsn <= snapshot_lsn {
                 return Ok(());
             }
@@ -92,19 +141,48 @@ impl Store {
             last_lsn = rec.lsn;
             replayed += 1;
             Ok(())
-        })?;
+        };
+        // A crash during a checkpoint leaves two. The first was synced before
+        // the second had any record, so damage in it is never a torn write.
+        let previous = root.join(PREVIOUS_WAL);
+        if previous.exists() {
+            Wal::read(&previous, &mut replay)?;
+        }
+        remove_if_there(&root.join(NEW_WAL))?;
+        let wal = Wal::open(&root.join(WAL), config.sync_on_commit, snapshot_lsn, &mut replay)?;
         // A new WAL survives a power loss only once its directory entry does.
         snapshot::sync_dir(root)?;
         let recovery =
             RecoveryInfo { snapshot_lsn, replayed_records: replayed, truncated_wal_bytes: wal.truncated_bytes() };
         let snapshot_size = snapshot_size(root);
-        Ok((Store { root: root.to_path_buf(), wal, last_lsn, snapshot_size, recovery, _lock: lock }, catalog))
+        let sync_on_commit = config.sync_on_commit;
+        let root = root.to_path_buf();
+        Ok((Store { root, wal, sync_on_commit, lost: false, last_lsn, snapshot_size, recovery, _lock: lock }, catalog))
     }
 
-    /// Durably records one committed transaction.
+    /// Records one committed transaction, durably if so configured.
     pub fn commit(&mut self, ops: Vec<Op>) -> Result<()> {
+        let before = self.position();
+        self.append(ops)?;
+        if self.sync_on_commit && self.position() != before {
+            if let Err(e) = self.wal.file().sync_data() {
+                self.truncate_to(before)?;
+                return Err(e.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Records one transaction, which is durable once [`Store::wal_file`] is
+    /// synced. Several can share one sync.
+    pub fn append(&mut self, ops: Vec<Op>) -> Result<()> {
         if ops.is_empty() {
             return Ok(());
+        }
+        if self.lost {
+            return Err(MyGraphError::Storage(
+                "the WAL was lost after a failed checkpoint; open the data again".into(),
+            ));
         }
         let lsn = self.last_lsn + 1;
         self.wal.append(&WalRecord { lsn, ops })?;
@@ -112,19 +190,59 @@ impl Store {
         Ok(())
     }
 
+    pub fn sync_on_commit(&self) -> bool {
+        self.sync_on_commit
+    }
+
+    pub fn wal_file(&self) -> &Arc<File> {
+        self.wal.file()
+    }
+
+    pub fn position(&self) -> Position {
+        Position { lsn: self.last_lsn, size: self.wal.size() }
+    }
+
+    /// Discards the transactions recorded after `position`, which must be in
+    /// the current WAL.
+    pub fn truncate_to(&mut self, position: Position) -> Result<()> {
+        self.wal.truncate(position.size)?;
+        self.last_lsn = position.lsn;
+        Ok(())
+    }
+
+    /// Starts a checkpoint of what is recorded so far: syncs the WAL, moves it
+    /// aside and starts another. Transactions can be recorded at once, while
+    /// [`Checkpoint::write`] does the long part. Only one can run at a time.
+    pub fn begin_checkpoint(&mut self) -> Result<Checkpoint> {
+        let (wal, previous, new) = (self.root.join(WAL), self.root.join(PREVIOUS_WAL), self.root.join(NEW_WAL));
+        self.wal.file().sync_data()?;
+        // the last checkpoint failed if there is one: this will include both
+        if !self.wal.is_empty() && !previous.exists() {
+            let next = Wal::create(&new)?;
+            fs::rename(&wal, &previous)?;
+            if let Err(e) = fs::rename(&new, &wal).map_err(Into::into).and_then(|()| snapshot::sync_dir(&self.root)) {
+                // take the old one back, whatever has its name now
+                self.lost = fs::rename(&previous, &wal).is_err();
+                return Err(e);
+            }
+            self.wal = next;
+        }
+        Ok(Checkpoint { root: self.root.clone(), lsn: self.last_lsn })
+    }
+
     /// Writes a snapshot of `catalog` (which must reflect every committed
-    /// record) and truncates the WAL.
+    /// record) and empties the WAL.
     pub fn checkpoint(&mut self, catalog: &Catalog) -> Result<()> {
-        snapshot::write(&self.root.join("snapshot.dat"), catalog, self.last_lsn)?;
-        self.snapshot_size = snapshot_size(&self.root);
-        self.wal.reset()
+        self.snapshot_size = self.begin_checkpoint()?.write(catalog)?;
+        Ok(())
     }
 
     pub fn wal_size(&self) -> u64 {
         self.wal.size()
     }
 
-    /// Bytes of the last snapshot; 0 if there is none.
+    /// Bytes of the snapshot when the store was opened or [`Store::checkpoint`]
+    /// wrote it; 0 if there is none.
     pub fn snapshot_size(&self) -> u64 {
         self.snapshot_size
     }
@@ -304,6 +422,90 @@ mod tests {
         fs::write(&wal, &bytes).unwrap();
         assert!(matches!(Store::open(dir.path(), &StoreConfig::default()), Err(MyGraphError::Corruption(_))));
         assert_eq!(fs::read(&wal).unwrap(), bytes);
+    }
+
+    /// A crash at any point of a checkpoint loses nothing.
+    #[test]
+    fn interrupted_checkpoints_lose_nothing() {
+        let copy = |from: &Path| {
+            let to = tempfile::tempdir().unwrap();
+            for entry in fs::read_dir(from).unwrap().map(|e| e.unwrap()).filter(|e| e.file_name() != "LOCK") {
+                fs::copy(entry.path(), to.path().join(entry.file_name())).unwrap();
+            }
+            to
+        };
+        for sync_on_commit in [true, false] {
+            let cfg = StoreConfig { sync_on_commit };
+            let check = |dir: &Path, nodes: usize, step: &str| {
+                for _ in 0..2 {
+                    let (mut store, cat) = Store::open(dir, &cfg).unwrap();
+                    assert_eq!(node_count(&cat), nodes, "{step}");
+                    // and it goes on from there
+                    store.commit(vec![node_op(nodes as u64)]).unwrap();
+                    drop(store);
+                    let (mut store, cat) = Store::open(dir, &cfg).unwrap();
+                    assert_eq!(node_count(&cat), nodes + 1, "{step}");
+                    let op = Op::Graph {
+                        database: DEFAULT_DATABASE.into(),
+                        schema: DEFAULT_SCHEMA.into(),
+                        change: Change::DeleteNode { id: nodes as u64 },
+                    };
+                    let mut after = cat.clone();
+                    after.apply(&op).unwrap();
+                    store.commit(vec![op]).unwrap();
+                    store.checkpoint(&after).unwrap();
+                    assert!(!dir.join(PREVIOUS_WAL).exists(), "{step}");
+                }
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let (mut store, mut cat) = Store::open(dir.path(), &cfg).unwrap();
+            let mut add = |store: &mut Store, id| {
+                cat.apply(&node_op(id)).unwrap();
+                store.commit(vec![node_op(id)]).unwrap();
+                cat.clone()
+            };
+            add(&mut store, 0);
+            let two = add(&mut store, 1);
+
+            // the WAL moved aside, before the new one takes its name
+            let moved = copy(dir.path());
+            fs::rename(moved.path().join(WAL), moved.path().join(PREVIOUS_WAL)).unwrap();
+            fs::write(moved.path().join(NEW_WAL), b"MYG").unwrap();
+            check(moved.path(), 2, "moved aside");
+
+            // both in place, no snapshot yet
+            let checkpoint = store.begin_checkpoint().unwrap();
+            check(copy(dir.path()).path(), 2, "just begun");
+            let three = add(&mut store, 2);
+            let old_wal = fs::read(dir.path().join(PREVIOUS_WAL)).unwrap();
+            check(copy(dir.path()).path(), 3, "begun, with a later record");
+            fs::write(dir.path().join("snapshot.tmp"), b"half").unwrap();
+            check(copy(dir.path()).path(), 3, "half a snapshot");
+
+            // damage in the first is not a torn write
+            let damaged = copy(dir.path());
+            flip(&damaged.path().join(PREVIOUS_WAL), old_wal.len() - 1);
+            assert!(matches!(Store::open(damaged.path(), &cfg), Err(MyGraphError::Corruption(_))));
+
+            // the snapshot written, the old WAL not deleted yet
+            checkpoint.write(&two).unwrap();
+            let kept = copy(dir.path());
+            fs::write(kept.path().join(PREVIOUS_WAL), &old_wal).unwrap();
+            check(kept.path(), 3, "not deleted yet");
+            check(copy(dir.path()).path(), 3, "finished");
+
+            // one that fails is included in the next
+            drop(store.begin_checkpoint().unwrap());
+            add(&mut store, 3);
+            let again = store.begin_checkpoint().unwrap();
+            let four = add(&mut store, 4);
+            let mut at_begin = three.clone();
+            at_begin.apply(&node_op(3)).unwrap();
+            again.write(&at_begin).unwrap();
+            check(copy(dir.path()).path(), 5, "after one that failed");
+            store.checkpoint(&four).unwrap();
+            assert!(store.wal.is_empty() && !dir.path().join(PREVIOUS_WAL).exists());
+        }
     }
 
     #[test]
