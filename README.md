@@ -414,6 +414,15 @@ on its own, a `CALL` returns every column):
 > relationships, `CALL { subquery }`, user-defined procedures, and `MERGE`
 > with several comma-separated patterns.
 
+**Limits** (a query beyond them fails with an error):
+
+| What | Limit |
+|---|---|
+| Nesting of parentheses, lists, maps, calls, `CASE`, `NOT` and signs in an expression | 100 levels |
+| Chained operators, as in `1 + 1 + ...` (`AND`, `OR`, `XOR` and comparisons have no limit) | 1,000 |
+| Paths plus relationships in the patterns of one `MATCH` or `MERGE` (`CREATE` has no limit) | 300 |
+| Nesting of lists and maps in a value | 64 levels |
+
 ### Indexes: you create them
 
 **What is automatic** (nothing to do):

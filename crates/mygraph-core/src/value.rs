@@ -5,6 +5,10 @@ use std::fmt;
 /// persisted encoding are deterministic.
 pub type PropertyMap = BTreeMap<String, Value>;
 
+/// Deepest nesting of lists and maps in a stored value: `[1]` has one level.
+/// The storage decoder accepts no more, so a deeper value must never be written.
+pub const MAX_VALUE_NESTING: usize = 64;
+
 /// A MyGraph value.
 ///
 /// Every variant except `Node`, `Relationship` and `Path` can be stored as a
@@ -53,6 +57,17 @@ pub struct RelationshipValue {
 impl Value {
     pub fn is_null(&self) -> bool {
         matches!(self, Value::Null)
+    }
+
+    /// Whether lists and maps nest more than `levels` deep. Looks no deeper
+    /// than that, so it is safe on any value.
+    pub fn nests_deeper_than(&self, levels: usize) -> bool {
+        let inside = |v: &Value| levels == 0 || v.nests_deeper_than(levels - 1);
+        match self {
+            Value::List(items) => levels == 0 || items.iter().any(inside),
+            Value::Map(map) => levels == 0 || map.values().any(inside),
+            _ => false,
+        }
     }
 
     /// Whether the value may be stored as a property.
@@ -321,5 +336,16 @@ mod tests {
         let n = Value::Node(Box::new(NodeValue { id: 1, labels: vec![], properties: PropertyMap::new() }));
         assert!(!Value::List(vec![n]).is_storable());
         assert!(Value::from(vec![1, 2]).is_storable());
+    }
+
+    #[test]
+    fn nesting() {
+        let list = |v| Value::List(vec![Value::Null, v]);
+        assert!(!Value::from(1).nests_deeper_than(0));
+        assert!(Value::List(vec![]).nests_deeper_than(0));
+        assert!(!list(Value::from(1)).nests_deeper_than(1));
+        let mixed = Value::Map(BTreeMap::from([("k".into(), list(Value::List(vec![])))]));
+        assert!(mixed.nests_deeper_than(2));
+        assert!(!mixed.nests_deeper_than(3));
     }
 }

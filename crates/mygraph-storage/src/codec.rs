@@ -5,9 +5,7 @@
 
 use std::io::Read;
 
-use mygraph_core::{Change, ConstraintKind, MyGraphError, Op, PropertyMap, Result, Value};
-
-const MAX_DEPTH: usize = 64;
+use mygraph_core::{Change, ConstraintKind, MyGraphError, Op, PropertyMap, Result, Value, MAX_VALUE_NESTING};
 
 pub(crate) mod tag {
     pub const NULL: u8 = 0;
@@ -349,7 +347,7 @@ impl<R: Read> Decoder<R> {
     }
 
     fn value_at(&mut self, depth: usize) -> Result<Value> {
-        if depth > MAX_DEPTH {
+        if depth > MAX_VALUE_NESTING {
             return Err(corrupt("value nesting too deep"));
         }
         Ok(match self.u8()? {

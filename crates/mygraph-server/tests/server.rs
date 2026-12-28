@@ -131,3 +131,17 @@ fn handshake_is_required() {
     assert_eq!(f.message_type, MessageType::Error as u8);
     assert!(read_frame(&mut s).unwrap().is_none());
 }
+
+#[test]
+fn a_deeply_nested_query_does_not_stop_the_server() {
+    let addr = start();
+    let mut c = Client::connect(&addr);
+    let mut other = Client::connect(&addr);
+    let q = format!("RETURN {}1{} AS x", "(".repeat(100_000), ")".repeat(100_000));
+    let (t, p) = c.query(&q, PropertyMap::new());
+    assert_eq!(t, MessageType::Error);
+    assert_eq!(p.get("code"), Some(&Value::from("Syntax")));
+    for client in [&mut c, &mut other] {
+        assert_eq!(client.request(MessageType::Ping, Payload::new()).0, MessageType::Pong);
+    }
+}

@@ -666,8 +666,7 @@ impl<'e, 'g> Matcher<'e, 'g> {
         let (rp, np) = &p.steps[step];
         let Some(st) = StepCtx::new(self.env, rp, np, &row)? else { return Ok(()) };
         if let Some(len) = rp.length {
-            let mut trail = Vec::new();
-            return self.expand_var(pi, step, &st, len, cur, &row, used, &mut trail, out);
+            return self.expand_var(pi, step, &st, len, cur, &row, used, out);
         }
         for (rid, other) in st.edges(self.env.graph, cur, used) {
             match st.bound_rel {
@@ -690,10 +689,51 @@ impl<'e, 'g> Matcher<'e, 'g> {
         Ok(())
     }
 
-    /// Depth-first expansion of a variable-length step. `trail` holds the
-    /// relationships taken so far, in traversal order.
+    /// Depth-first expansion of a variable-length step. Paths can be as long
+    /// as the graph, so the pending branches are kept in a `Vec`, not on the
+    /// call stack.
     #[allow(clippy::too_many_arguments)]
     fn expand_var(
+        &self,
+        pi: usize,
+        step: usize,
+        st: &StepCtx<'_>,
+        len: VarLength,
+        start: NodeId,
+        row: &Row,
+        used: &mut Vec<RelId>,
+        out: &mut Vec<Row>,
+    ) -> Result<()> {
+        // relationships to follow from the node at each depth of the current path
+        let branches = |cur: NodeId, depth: usize, used: &[RelId]| {
+            let deeper = len.max.is_none_or(|m| depth < m as usize);
+            if deeper { st.edges(self.env.graph, cur, used) } else { Vec::new() }.into_iter()
+        };
+        // relationships taken so far, in traversal order
+        let mut trail = Vec::new();
+        self.reach_var(pi, step, st, len, start, row, used, &trail, out)?;
+        let mut pending = vec![branches(start, 0, used)];
+        while let Some(edges) = pending.last_mut() {
+            if let Some((rid, other)) = edges.next() {
+                used.push(rid);
+                trail.push(rid);
+                self.reach_var(pi, step, st, len, other, row, used, &trail, out)?;
+                pending.push(branches(other, trail.len(), used));
+            } else {
+                pending.pop();
+                // the first entry leaves the start node, which no relationship led to
+                if trail.pop().is_some() {
+                    used.pop();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Continues with the next step if the variable-length step may end at
+    /// `cur`, reached through `trail`.
+    #[allow(clippy::too_many_arguments)]
+    fn reach_var(
         &self,
         pi: usize,
         step: usize,
@@ -702,34 +742,25 @@ impl<'e, 'g> Matcher<'e, 'g> {
         cur: NodeId,
         row: &Row,
         used: &mut Vec<RelId>,
-        trail: &mut Vec<RelId>,
+        trail: &[RelId],
         out: &mut Vec<Row>,
     ) -> Result<()> {
-        let g = self.env.graph;
-        let depth = trail.len() as u32;
-        if depth >= len.min && st.reached_ok(g, cur)? {
+        if trail.len() < len.min as usize || !st.reached_ok(self.env.graph, cur)? {
+            return Ok(());
+        }
+        let mut r = row.clone();
+        if st.rel.variable.is_some() {
             let mut rels: Vec<Val> = trail.iter().map(|r| Val::Rel(*r)).collect();
             if self.pats[pi].reversed {
                 rels.reverse();
             }
             let list = Val::List(rels);
-            let same_as_bound = st.bound_rel.is_none_or(|b| *b == list);
-            let mut r = row.clone();
-            if same_as_bound
-                && self.bind(&mut r, &st.rel.variable, list)?
-                && self.bind(&mut r, &st.node.variable, Val::Node(cur))?
-            {
-                self.expand(pi, step + 1, cur, r, used, out)?;
+            if st.bound_rel.is_some_and(|b| *b != list) || !self.bind(&mut r, &st.rel.variable, list)? {
+                return Ok(());
             }
         }
-        if len.max.is_none_or(|m| depth < m) {
-            for (rid, other) in st.edges(g, cur, used) {
-                used.push(rid);
-                trail.push(rid);
-                self.expand_var(pi, step, st, len, other, row, used, trail, out)?;
-                trail.pop();
-                used.pop();
-            }
+        if self.bind(&mut r, &st.node.variable, Val::Node(cur))? {
+            self.expand(pi, step + 1, cur, r, used, out)?;
         }
         Ok(())
     }

@@ -98,6 +98,31 @@ fn torn_wal_write_is_discarded() {
     assert_eq!(names(&Database::open(crash.path()).unwrap()), vec![Value::from("Alice"), Value::from("Dan")]);
 }
 
+/// A value nested deeper than the WAL and snapshot readers accept used to be
+/// written anyway: recovery then dropped that record and every later one.
+#[test]
+fn values_too_deep_to_be_read_back_are_not_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let crash = tempfile::tempdir().unwrap();
+    let nested = |levels: usize| (0..levels).fold(Value::from(1), |v, _| Value::List(vec![v]));
+    let db = Database::open(dir.path()).unwrap();
+    db.execute("CREATE (:User {name: 'Deep', v: $v})", params! { "v" => nested(64) }).unwrap();
+    for q in ["CREATE (:User {name: 'Deeper', v: $v})", "MATCH (u:User) SET u.v = $v", "MERGE (:User {v: $v})"] {
+        assert!(db.execute(q, params! { "v" => nested(65) }).is_err(), "{q}");
+    }
+    db.execute("CREATE (:User {name: 'Later'})", params! {}).unwrap();
+    copy_dir(dir.path(), crash.path());
+    drop(db); // writes a snapshot
+
+    for from in [crash.path(), dir.path()] {
+        let db = Database::open(from).unwrap();
+        assert_eq!(db.recovery_info().unwrap().truncated_wal_bytes, 0);
+        assert_eq!(names(&db), vec![Value::from("Deep"), Value::from("Later")]);
+        let r = db.execute("MATCH (u:User {name: 'Deep'}) RETURN u.v", params! {}).unwrap();
+        assert_eq!(r.rows[0][0], nested(64));
+    }
+}
+
 #[test]
 fn second_instance_cannot_open_same_directory() {
     let dir = tempfile::tempdir().unwrap();

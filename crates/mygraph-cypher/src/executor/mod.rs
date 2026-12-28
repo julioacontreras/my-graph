@@ -681,6 +681,10 @@ impl Executor<'_> {
             }
         }
 
+        for v in produced.iter().flat_map(|(pr, _)| pr.values()) {
+            v.check_nesting()?;
+        }
+
         if p.distinct {
             let mut seen = HashSet::new();
             produced.retain(|(pr, _)| seen.insert(group_key(&columns.iter().map(|c| &pr[c]).collect::<Vec<_>>())));
@@ -756,55 +760,54 @@ fn agg_var(i: usize) -> String {
 
 /// Replaces aggregate calls with references to synthetic variables.
 fn extract_aggregates(e: &Expr, aggs: &mut Vec<AggSpec>) -> Result<Expr> {
-    let rec = |x: &Expr, aggs: &mut Vec<AggSpec>| extract_aggregates(x, aggs).map(Box::new);
-    Ok(match e {
-        Expr::CountStar => {
-            aggs.push(AggSpec { func: AggFn::Count, arg: None, distinct: false });
-            Expr::Variable(agg_var(aggs.len() - 1))
+    let mut out = e.clone();
+    let mut pending = vec![&mut out];
+    while let Some(x) = pending.pop() {
+        if let Some(spec) = as_aggregate(x)? {
+            aggs.push(spec);
+            *x = Expr::Variable(agg_var(aggs.len() - 1));
+            continue;
         }
-        Expr::FunctionCall { name, args, distinct } if is_aggregate_function(name) => {
-            let func = match name.to_ascii_lowercase().as_str() {
-                "count" => AggFn::Count,
-                "sum" => AggFn::Sum,
-                "avg" => AggFn::Avg,
-                "min" => AggFn::Min,
-                "max" => AggFn::Max,
-                _ => AggFn::Collect,
-            };
-            if args.len() != 1 {
-                return Err(MyGraphError::Semantic(format!("`{name}` expects exactly one argument")));
+        match x {
+            Expr::Literal(_) | Expr::Parameter(_) | Expr::Variable(_) | Expr::CountStar => {}
+            Expr::Property(x, _) | Expr::Unary(_, x) | Expr::HasLabels(x, _) | Expr::IsNull { expr: x, .. } => {
+                pending.push(x)
             }
-            if args[0].contains_aggregate() {
-                return Err(MyGraphError::Semantic("aggregate functions cannot be nested".into()));
+            Expr::Index(a, b) | Expr::Binary(_, a, b) => pending.extend([&mut **a, &mut **b]),
+            Expr::List(items) | Expr::FunctionCall { args: items, .. } => pending.extend(items),
+            Expr::Map(entries) => pending.extend(entries.iter_mut().map(|(_, v)| v)),
+            Expr::Case { operand, branches, default } => {
+                pending.extend(operand.as_deref_mut());
+                pending.extend(branches.iter_mut().flat_map(|(w, t)| [w, t]));
+                pending.extend(default.as_deref_mut());
             }
-            aggs.push(AggSpec { func, arg: Some(args[0].clone()), distinct: *distinct });
-            Expr::Variable(agg_var(aggs.len() - 1))
         }
-        Expr::Literal(_) | Expr::Parameter(_) | Expr::Variable(_) => e.clone(),
-        Expr::Property(b, k) => Expr::Property(rec(b, aggs)?, k.clone()),
-        Expr::Index(a, b) => Expr::Index(rec(a, aggs)?, rec(b, aggs)?),
-        Expr::List(items) => Expr::List(items.iter().map(|i| extract_aggregates(i, aggs)).collect::<Result<_>>()?),
-        Expr::Map(entries) => Expr::Map(
-            entries.iter().map(|(k, v)| Ok((k.clone(), extract_aggregates(v, aggs)?))).collect::<Result<_>>()?,
-        ),
-        Expr::Unary(op, x) => Expr::Unary(*op, rec(x, aggs)?),
-        Expr::Binary(op, a, b) => Expr::Binary(*op, rec(a, aggs)?, rec(b, aggs)?),
-        Expr::IsNull { expr, negated } => Expr::IsNull { expr: rec(expr, aggs)?, negated: *negated },
-        Expr::HasLabels(x, l) => Expr::HasLabels(rec(x, aggs)?, l.clone()),
-        Expr::FunctionCall { name, args, distinct } => Expr::FunctionCall {
-            name: name.clone(),
-            args: args.iter().map(|a| extract_aggregates(a, aggs)).collect::<Result<_>>()?,
-            distinct: *distinct,
-        },
-        Expr::Case { operand, branches, default } => Expr::Case {
-            operand: operand.as_ref().map(|o| rec(o, aggs)).transpose()?,
-            branches: branches
-                .iter()
-                .map(|(w, t)| Ok((extract_aggregates(w, aggs)?, extract_aggregates(t, aggs)?)))
-                .collect::<Result<_>>()?,
-            default: default.as_ref().map(|d| rec(d, aggs)).transpose()?,
-        },
-    })
+    }
+    Ok(out)
+}
+
+/// The aggregation `e` asks for, if it is an aggregate function call.
+fn as_aggregate(e: &Expr) -> Result<Option<AggSpec>> {
+    let (name, args, distinct) = match e {
+        Expr::CountStar => return Ok(Some(AggSpec { func: AggFn::Count, arg: None, distinct: false })),
+        Expr::FunctionCall { name, args, distinct } if is_aggregate_function(name) => (name, args, *distinct),
+        _ => return Ok(None),
+    };
+    let func = match name.to_ascii_lowercase().as_str() {
+        "count" => AggFn::Count,
+        "sum" => AggFn::Sum,
+        "avg" => AggFn::Avg,
+        "min" => AggFn::Min,
+        "max" => AggFn::Max,
+        _ => AggFn::Collect,
+    };
+    if args.len() != 1 {
+        return Err(MyGraphError::Semantic(format!("`{name}` expects exactly one argument")));
+    }
+    if args[0].contains_aggregate() {
+        return Err(MyGraphError::Semantic("aggregate functions cannot be nested".into()));
+    }
+    Ok(Some(AggSpec { func, arg: Some(args[0].clone()), distinct }))
 }
 
 struct Accumulator {
