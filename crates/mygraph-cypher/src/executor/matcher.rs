@@ -30,6 +30,7 @@ use mygraph_core::{
 use crate::ast::*;
 use crate::executor::eval::{equals, type_err, Env, RegexCache, Row, Val};
 use crate::executor::paths::{self, Path};
+use crate::limits::Meter;
 
 /// What one part of a split search returns, given its environment and a
 /// function that runs the search into a sink.
@@ -68,13 +69,15 @@ pub(crate) trait Sink {
 }
 
 /// Collects rows: all of them, or the first `max`.
-pub(crate) struct Rows {
+pub(crate) struct Rows<'m> {
     pub rows: Vec<Row>,
     pub max: usize,
+    pub meter: &'m Meter<'m>,
 }
 
-impl Sink for Rows {
+impl Sink for Rows<'_> {
     fn push(&mut self, row: &Row) -> Result<()> {
+        self.meter.keep_row()?;
         self.rows.push(row.visible());
         Ok(())
     }
@@ -706,9 +709,11 @@ impl<'e, 'g> Matcher<'e, 'g> {
         let (claimed, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
         let done: Mutex<Vec<(usize, Result<P>)>> = Mutex::new(Vec::new());
         let (graph, params, tuning, plan) = (self.env.graph, self.env.params, self.env.tuning, &self.plan);
+        let budget = self.env.meter.budget;
         let work = || {
             let regexes = RegexCache::default(); // not shared: threads would wait for each other
-            let env = Env { graph, params, regexes: &regexes, tuning };
+            let meter = Meter::new(budget);
+            let env = Env { graph, params, regexes: &regexes, tuning, meter: &meter };
             let m = Matcher { env: &env, plan: Arc::clone(plan) };
             let mut row = row.clone();
             while !failed.load(Ordering::Relaxed) {
@@ -841,6 +846,7 @@ impl<'e, 'g> Matcher<'e, 'g> {
             if out.full() {
                 break;
             }
+            self.env.meter.work(1)?;
             if !check.matches(self.env.graph, nid) {
                 continue;
             }
@@ -1069,6 +1075,7 @@ impl<'e, 'g> Matcher<'e, 'g> {
             if out.full() {
                 break;
             }
+            self.env.meter.work(1)?;
             match &st.bound_rel {
                 None => {}
                 Some(Val::Rel(b)) if *b == rid => {}
@@ -1114,6 +1121,7 @@ impl<'e, 'g> Matcher<'e, 'g> {
                 break; // the callers stop too, so `used` is not read again
             }
             if let Some((rid, other)) = edges.next() {
+                self.env.meter.work(1)?;
                 used.push(rid);
                 trail.push(rid);
                 self.reach_var(pi, step, st, len, other, row, used, &trail, out)?;
@@ -1166,6 +1174,7 @@ impl<'e, 'g> Matcher<'e, 'g> {
             for &cur in &level {
                 edges.clear();
                 st.edges_into(g, cur, &[], st.rel.direction, &mut edges);
+                self.env.meter.work(1)?;
                 for &(rel, other) in &edges {
                     let new = seen.insert(other);
                     if new {
@@ -1309,6 +1318,7 @@ impl<'e, 'g> Matcher<'e, 'g> {
                 if out.full() {
                     break;
                 }
+                self.env.meter.work(1)?;
                 row.truncate(with_start);
                 if !st.node_ok(g, e)? || !self.bind_known(row, &end.variable, Val::Node(e), ends.implies)? {
                     continue;
@@ -1359,11 +1369,12 @@ struct StepCtx<'a> {
     node_check: NodeCheck,
     bound_rel: Option<Val>,
     bound_node: Option<Val>,
+    meter: &'a Meter<'a>,
 }
 
 impl<'a> StepCtx<'a> {
     /// `None` when nothing can match (an unknown type or label).
-    fn new(env: &Env<'_>, rel: &'a RelPattern, node: &'a NodePattern, row: &Row) -> Result<Option<Self>> {
+    fn new(env: &'a Env<'_>, rel: &'a RelPattern, node: &'a NodePattern, row: &Row) -> Result<Option<Self>> {
         let types: Vec<u32> = rel.types.iter().filter_map(|t| env.graph.rel_type_id(t)).collect();
         if !rel.types.is_empty() && types.is_empty() {
             return Ok(None);
@@ -1380,6 +1391,7 @@ impl<'a> StepCtx<'a> {
             node_check,
             bound_rel: rel.variable.as_ref().and_then(|v| row.get(v)).cloned(),
             bound_node: node.variable.as_ref().and_then(|v| row.get(v)).cloned(),
+            meter: env.meter,
         }))
     }
 
@@ -1400,6 +1412,7 @@ impl<'a> StepCtx<'a> {
     /// buffer instead of allocating per node).
     fn edges_into(&self, g: &Graph, cur: NodeId, used: &[RelId], dir: Direction, out: &mut Vec<(RelId, NodeId)>) {
         let Some(node) = g.node(cur) else { return };
+        self.meter.spend(node.degree());
         let mut consider = |a: &Adjacent, outgoing: bool| {
             // a self-loop is already listed among the outgoing relationships
             if !outgoing && dir == Direction::Both && a.other == cur {
@@ -1486,7 +1499,7 @@ impl<'a> StepCtx<'a> {
         }
         let found = match weight {
             Some(w) => self.lightest(g, s, e, len, w, used)?,
-            None => self.shortest(g, s, e, len, all, used),
+            None => self.shortest(g, s, e, len, all, used)?,
         };
         if let Some(k) = key {
             g.cache_paths(k, found.clone());
@@ -1496,22 +1509,33 @@ impl<'a> StepCtx<'a> {
 
     /// Shortest paths from `s` to `e` by number of relationships: one, or
     /// all of them when `all`.
-    fn shortest(&self, g: &Graph, s: NodeId, e: NodeId, len: VarLength, all: bool, used: &[RelId]) -> Vec<Path> {
+    fn shortest(
+        &self,
+        g: &Graph,
+        s: NodeId,
+        e: NodeId,
+        len: VarLength,
+        all: bool,
+        used: &[RelId],
+    ) -> Result<Vec<Path>> {
         if s == e {
-            return if len.min == 0 { vec![(vec![s], Vec::new())] } else { Vec::new() };
+            return Ok(if len.min == 0 { vec![(vec![s], Vec::new())] } else { Vec::new() });
         }
         let max = len.max.unwrap_or(u32::MAX);
         if all {
-            return paths::breadth_first(s, e, max, true, |u, out| {
-                self.edges_into(g, u, used, self.rel.direction, out)
-            });
+            let edges = |u, out: &mut Vec<_>| {
+                self.edges_into(g, u, used, self.rel.direction, out);
+                self.meter.work(1)
+            };
+            let found = |paths| self.meter.work(1).and_then(|()| self.meter.check_rows(paths));
+            return paths::breadth_first(s, e, max, true, edges, found);
         }
         let dirs = [self.rel.direction, flip(self.rel.direction)];
-        paths::bidirectional_bfs(s, e, max, |u, backward, out| {
-            self.edges_into(g, u, used, dirs[usize::from(backward)], out)
-        })
-        .into_iter()
-        .collect()
+        let found = paths::bidirectional_bfs(s, e, max, |u, backward, out| {
+            self.edges_into(g, u, used, dirs[usize::from(backward)], out);
+            self.meter.work(1)
+        })?;
+        Ok(found.into_iter().collect())
     }
 
     /// The path from `s` to `e` whose relationships have the smallest sum
@@ -1534,6 +1558,7 @@ impl<'a> StepCtx<'a> {
         let found = paths::bidirectional_dijkstra(s, e, |u, backward, out| {
             plain.clear();
             self.edges_into(g, u, used, dirs[usize::from(backward)], &mut plain);
+            self.meter.work(1)?;
             for &(rid, v) in &plain {
                 out.push((rid, v, rel_weight(g, rid, weight)?));
             }

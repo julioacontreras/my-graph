@@ -45,6 +45,11 @@ class ConstraintError(QueryError):
     undone; earlier statements of an open transaction are kept."""
 
 
+class LimitError(QueryError):
+    """The statement went beyond a limit of the server (time or rows). It was
+    undone; earlier statements of an open transaction are kept."""
+
+
 class TransactionError(QueryError):
     """Invalid transaction use, such as COMMIT with no open transaction."""
 
@@ -54,6 +59,7 @@ _BY_CODE: dict[str, type[QueryError]] = {
     "NotFound": NotFoundError,
     "AlreadyExists": AlreadyExistsError,
     "ConstraintViolation": ConstraintError,
+    "LimitExceeded": LimitError,
     "Transaction": TransactionError,
 }
 

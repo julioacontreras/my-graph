@@ -89,6 +89,7 @@ pub fn error_code(e: &MyGraphError) -> &'static str {
         MyGraphError::InvalidName(_) => "InvalidName",
         MyGraphError::Unsupported(_) => "Unsupported",
         MyGraphError::ConstraintViolation(_) => "ConstraintViolation",
+        MyGraphError::LimitExceeded(_) => "LimitExceeded",
         MyGraphError::Transaction(_) => "Transaction",
         MyGraphError::Storage(_) => "Storage",
         MyGraphError::Corruption(_) => "Corruption",

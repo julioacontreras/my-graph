@@ -61,6 +61,7 @@ pub(crate) fn call(env: &Env<'_>, name: &str, args: Vec<Val>) -> Result<Val> {
                 if out.len() > 10_000_000 {
                     return Err(MyGraphError::Execution("range() is too large".into()));
                 }
+                env.meter.check_rows(out.len())?;
                 i = match i.checked_add(step) {
                     Some(v) => v,
                     None => break,

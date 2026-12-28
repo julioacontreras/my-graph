@@ -227,7 +227,7 @@ impl Inner {
     fn read_query(&self, session: &SessionState, q: &Query, params: &Params) -> Result<ExecResult> {
         let graph = &self.catalog.database(&session.database)?.schema(&session.schema)?.graph;
         graph.set_path_cache_capacity(self.config.path_cache_entries);
-        mygraph_cypher::execute_read(q, graph, params, &self.config.tuning)
+        mygraph_cypher::execute_read(q, graph, params, &self.config.tuning, &self.config.limits)
     }
 
     fn run_statement(&mut self, session: &mut SessionState, stmt: &Statement, params: &Params) -> Result<QueryResult> {
@@ -264,8 +264,8 @@ impl Inner {
         let mark = journal.mark();
         let (graph, ids) = self.catalog.database_mut(db)?.write_parts(schema)?;
         graph.set_path_cache_capacity(self.config.path_cache_entries);
-        let result =
-            mygraph_cypher::execute(q, &mut WriteContext::new(graph, ids, journal), params, &self.config.tuning)?;
+        let mut ctx = WriteContext::new(graph, ids, journal);
+        let result = mygraph_cypher::execute(q, &mut ctx, params, &self.config.tuning, &self.config.limits)?;
         // Constraints are checked once the whole statement has run; the caller
         // rolls the statement back if this fails.
         graph.check_constraints(&journal.changes()[mark..])?;

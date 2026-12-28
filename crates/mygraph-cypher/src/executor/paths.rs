@@ -25,14 +25,16 @@ pub(crate) type Path = (Vec<NodeId>, Vec<RelId>);
 pub(crate) type WeightedEdge = (RelId, NodeId, f64);
 
 /// Breadth-first search from `s` to `e`, at most `max` relationships long.
-/// Returns one shortest path, or all of them, in adjacency order.
+/// Returns one shortest path, or all of them, in adjacency order. `found` is
+/// told how many paths there are while they are put together, and can stop it.
 pub(crate) fn breadth_first(
     s: NodeId,
     e: NodeId,
     max: u32,
     all: bool,
-    mut edges: impl FnMut(NodeId, &mut Vec<(RelId, NodeId)>),
-) -> Vec<Path> {
+    mut edges: impl FnMut(NodeId, &mut Vec<(RelId, NodeId)>) -> Result<()>,
+    mut found: impl FnMut(usize) -> Result<()>,
+) -> Result<Vec<Path>> {
     // node -> (depth, [(relationship, parent)])
     let mut seen: IdMap<NodeId, (u32, Vec<(RelId, NodeId)>)> = IdMap::default();
     seen.insert(s, (0, Vec::new()));
@@ -44,7 +46,7 @@ pub(crate) fn breadth_first(
         let mut next = Vec::new();
         for u in frontier {
             buf.clear();
-            edges(u, &mut buf);
+            edges(u, &mut buf)?;
             for &(rid, v) in &buf {
                 match seen.get_mut(&v) {
                     None => {
@@ -59,12 +61,13 @@ pub(crate) fn breadth_first(
         frontier = next;
     }
     if !seen.contains_key(&e) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     // walk the parent links back from `e`
     let mut paths = Vec::new();
     let mut stack: Vec<(NodeId, Vec<NodeId>, Vec<RelId>)> = vec![(e, vec![e], Vec::new())];
     while let Some((n, nodes, rels)) = stack.pop() {
+        found(paths.len())?;
         if n == s {
             let (mut nodes, mut rels) = (nodes, rels);
             nodes.reverse();
@@ -85,7 +88,8 @@ pub(crate) fn breadth_first(
             stack.push((*parent, ns, rs));
         }
     }
-    paths
+    found(paths.len())?;
+    Ok(paths)
 }
 
 /// One shortest path (fewest relationships, at most `max`), searching from
@@ -95,8 +99,8 @@ pub(crate) fn bidirectional_bfs(
     s: NodeId,
     e: NodeId,
     max: u32,
-    mut edges: impl FnMut(NodeId, bool, &mut Vec<(RelId, NodeId)>),
-) -> Option<Path> {
+    mut edges: impl FnMut(NodeId, bool, &mut Vec<(RelId, NodeId)>) -> Result<()>,
+) -> Result<Option<Path>> {
     // node -> (relationship, neighbour one step closer to that side's root)
     let mut seen: [IdMap<NodeId, Option<(RelId, NodeId)>>; 2] = [IdMap::default(), IdMap::default()];
     seen[0].insert(s, None);
@@ -110,7 +114,7 @@ pub(crate) fn bidirectional_bfs(
         let mut meet: Option<NodeId> = None;
         for u in std::mem::take(&mut frontier[side]) {
             buf.clear();
-            edges(u, side == 1, &mut buf);
+            edges(u, side == 1, &mut buf)?;
             for &(rid, v) in &buf {
                 if seen[side].contains_key(&v) {
                     continue;
@@ -129,11 +133,11 @@ pub(crate) fn bidirectional_bfs(
         }
         depth += 1;
         if let Some(m) = meet {
-            return Some(join(m, |side, n| seen[side].get(&n).copied().flatten()));
+            return Ok(Some(join(m, |side, n| seen[side].get(&n).copied().flatten())));
         }
         frontier[side] = next;
     }
-    None
+    Ok(None)
 }
 
 /// Per side of a weighted search: node -> (distance from that side's root,
@@ -395,14 +399,17 @@ mod tests {
         for _ in 0..200 {
             let n = 2 + next(30) as usize;
             let g = G((0..next(3 * n as u64)).map(|_| (next(n as u64), next(n as u64), 1.0)).collect());
-            let plain = |u, out: &mut Vec<_>| out.extend(g.edges(u, false).into_iter().map(|(r, v, _)| (r, v)));
-            let both = |u, b, out: &mut Vec<_>| out.extend(g.edges(u, b).into_iter().map(|(r, v, _)| (r, v)));
+            let both = |u, b, out: &mut Vec<_>| {
+                out.extend(g.edges(u, b).into_iter().map(|(r, v, _)| (r, v)));
+                Ok(())
+            };
+            let plain = |u, out: &mut Vec<_>| both(u, false, out);
             let (s, e) = (next(n as u64), next(n as u64));
             if s == e {
                 continue;
             }
-            let one = breadth_first(s, e, u32::MAX, false, plain);
-            let two = bidirectional_bfs(s, e, u32::MAX, both);
+            let one = breadth_first(s, e, u32::MAX, false, plain, |_| Ok(())).unwrap();
+            let two = bidirectional_bfs(s, e, u32::MAX, both).unwrap();
             assert_eq!(one.first().map(|p| p.1.len()), two.as_ref().map(|p| p.1.len()), "{s} -> {e}");
         }
     }

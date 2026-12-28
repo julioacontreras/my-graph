@@ -11,9 +11,11 @@
 pub mod ast;
 pub mod executor;
 pub mod lexer;
+mod limits;
 pub mod parser;
 pub mod semantic;
 
 pub use ast::{AdminCommand, IndexTarget, Query, Statement};
 pub use executor::{execute, execute_read, ExecResult, QueryStats};
+pub use limits::Limits;
 pub use parser::parse;

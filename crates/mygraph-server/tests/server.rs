@@ -4,8 +4,9 @@
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
-use mygraph::{Database, PropertyMap, Value};
+use mygraph::{Config, Database, PropertyMap, Value};
 use mygraph_protocol::{read_frame, write_frame, MessageType, Payload};
 
 struct Client {
@@ -46,9 +47,13 @@ impl Client {
 }
 
 fn start() -> String {
+    serve(Database::in_memory().unwrap())
+}
+
+fn serve(db: Database) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
-    let db = Arc::new(Database::in_memory().unwrap());
+    let db = Arc::new(db);
     thread::spawn(move || mygraph_server::serve(listener, db));
     addr
 }
@@ -144,4 +149,25 @@ fn a_deeply_nested_query_does_not_stop_the_server() {
     for client in [&mut c, &mut other] {
         assert_eq!(client.request(MessageType::Ping, Payload::new()).0, MessageType::Pong);
     }
+}
+
+#[test]
+fn an_endless_query_stops_and_the_others_go_on() {
+    let addr = serve(Database::open(Config::default().query_timeout(Duration::from_secs(1))).unwrap());
+    let mut c = Client::connect(&addr);
+    c.rows("UNWIND range(1, 14) AS i CREATE (:K {i: i})");
+    c.rows("MATCH (a:K), (b:K) WHERE a.i <> b.i CREATE (a)-[:R]->(b)");
+    let mut other = Client::connect(&addr);
+    let endless = thread::spawn(move || {
+        let (t, p) = c.query("MATCH (a:K)-[*]->(b:K) RETURN count(*)", PropertyMap::new());
+        assert_eq!((t, p.get("code")), (MessageType::Error, Some(&Value::from("LimitExceeded"))));
+        c // the connection is still usable
+    });
+    let mut served = 0;
+    while !endless.is_finished() {
+        assert_eq!(other.rows("MATCH (n:K) RETURN count(n)"), vec![Value::List(vec![Value::Integer(14)])]);
+        served += 1;
+    }
+    assert!(served > 10, "only {served} queries served meanwhile");
+    assert_eq!(endless.join().unwrap().rows("RETURN 1"), vec![Value::List(vec![Value::Integer(1)])]);
 }

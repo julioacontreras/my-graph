@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Limits per query, off by default: `Config::query_timeout` and
+  `Config::query_max_rows`, or `--query-timeout SECONDS` and
+  `--query-max-rows N` in the server. A statement beyond a limit is undone and
+  fails with the new error `LimitExceeded` (`LimitError` in the Python client).
+- `bench_mixed --contention`: read latency of 1, 8 and 32 threads next to a
+  writer and next to open transactions. `tree_volume` reports the bytes per node
+  or relationship and, on Linux, the peak memory.
+
 ## 0.6.0
 
 The engine adapts to the size of the graph, and large scans, traversals and

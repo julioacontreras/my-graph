@@ -532,6 +532,26 @@ weight on the path, or a lighter (or missing, or invalid) weight anywhere.
 Other changes keep it, so repeated searches stay fast while the graph is
 being updated, and results are always the same as without the cache.
 
+### Query limits
+
+By default a query may run for as long and use as much memory as it needs, so
+one careless query (`MATCH p = (a)-[*]->(b) RETURN p` on a dense graph) can
+take the whole server down. Two limits prevent it:
+
+| Limit | Server | Embedded |
+|---|---|---|
+| Longest a statement may run | `--query-timeout SECONDS` | `Config::query_timeout(duration)` |
+| Most rows each clause may keep in memory | `--query-max-rows N` | `Config::query_max_rows(n)` |
+
+- A statement beyond a limit fails with a `LimitExceeded` error and changes
+  nothing. In an explicit transaction the earlier statements are kept.
+- The time does not include the wait for other statements. It is checked
+  regularly, but sorting a long result is not interrupted.
+- The rows are those found or unwound, the groups, and the values of
+  `collect()` and of `DISTINCT` aggregates. `count`, `sum`, `avg`, `min` and
+  `max` keep one row however many they read. Rows are counted, not bytes.
+- Index and constraint creation have no limit.
+
 ### Large graphs
 
 The engine chooses how to run by the size of the schema (nodes plus

@@ -10,6 +10,7 @@ use regex::Regex;
 
 use crate::ast::{is_aggregate_function, BinaryOp, Expr, Name, UnaryOp};
 use crate::executor::functions;
+use crate::limits::Meter;
 
 /// Executor-internal value. Unlike [`Value`], nodes and relationships are
 /// references by id, so bindings stay cheap and always see current data.
@@ -470,6 +471,8 @@ pub(crate) struct Env<'a> {
     /// Compiled `=~` patterns, shared by every row of one query.
     pub regexes: &'a RegexCache,
     pub tuning: &'a Tuning,
+    /// Counts the work of this thread against the limits of the query.
+    pub meter: &'a Meter<'a>,
 }
 
 /// Cache of compiled regular expressions, keyed by the source pattern.

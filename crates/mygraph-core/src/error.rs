@@ -21,6 +21,8 @@ pub enum MyGraphError {
     Unsupported(String),
     #[error("constraint violation: {0}")]
     ConstraintViolation(String),
+    #[error("limit exceeded: {0}")]
+    LimitExceeded(String),
     #[error("transaction error: {0}")]
     Transaction(String),
     #[error("storage error: {0}")]

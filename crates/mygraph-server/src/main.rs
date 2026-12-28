@@ -1,18 +1,23 @@
-//! `mygraph-server start [--host HOST] [--port PORT] [--data DIR] [--threads N]`
+//! `mygraph-server start [--host HOST] [--port PORT] [--data DIR] [--threads N]
+//! [--query-timeout SECONDS] [--query-max-rows N]`
 //!
 //! Without `--data` the instance is in-memory.
 
 use std::net::TcpListener;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use mygraph::{Config, Database};
 
 const USAGE: &str = "usage:
   mygraph-server start [--host HOST] [--port PORT] [--data DIR] [--threads N]
+                       [--query-timeout SECONDS] [--query-max-rows N]
 
 defaults: --host 127.0.0.1 --port 6660, in-memory without --data,
---threads (most threads that queries use) the number of processors";
+--threads (most threads that queries use) the number of processors,
+no --query-timeout (longest a statement may run) and no --query-max-rows (most
+rows each clause of a query may keep in memory)";
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
@@ -28,13 +33,15 @@ fn main() -> ExitCode {
                 println!("{USAGE}");
                 return ExitCode::SUCCESS;
             }
-            "--host" | "--port" | "--data" | "--threads" => match args.next() {
-                Some(v) => v,
-                None => {
-                    eprintln!("{a} needs a value\n{USAGE}");
-                    return ExitCode::from(2);
+            "--host" | "--port" | "--data" | "--threads" | "--query-timeout" | "--query-max-rows" => {
+                match args.next() {
+                    Some(v) => v,
+                    None => {
+                        eprintln!("{a} needs a value\n{USAGE}");
+                        return ExitCode::from(2);
+                    }
                 }
-            },
+            }
             other => {
                 eprintln!("unknown argument `{other}`\n{USAGE}");
                 return ExitCode::from(2);
@@ -53,6 +60,20 @@ fn main() -> ExitCode {
                 Ok(n) if n > 0 => config = config.threads(n),
                 _ => {
                     eprintln!("invalid number of threads `{value}`");
+                    return ExitCode::from(2);
+                }
+            },
+            "--query-timeout" => match value.parse().ok().and_then(|s| Duration::try_from_secs_f64(s).ok()) {
+                Some(t) if !t.is_zero() => config = config.query_timeout(t),
+                _ => {
+                    eprintln!("invalid query timeout `{value}`");
+                    return ExitCode::from(2);
+                }
+            },
+            "--query-max-rows" => match value.parse() {
+                Ok(n) if n > 0 => config = config.query_max_rows(n),
+                _ => {
+                    eprintln!("invalid number of rows `{value}`");
                     return ExitCode::from(2);
                 }
             },

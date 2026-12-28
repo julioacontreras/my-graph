@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use mygraph_core::Tuning;
+use mygraph_cypher::Limits;
 
 /// Instance configuration.
 ///
@@ -18,6 +20,7 @@ pub struct Config {
     adaptive: bool,
     pub(crate) path_cache_entries: usize,
     pub(crate) tuning: Tuning,
+    pub(crate) limits: Limits,
 }
 
 impl Default for Config {
@@ -30,6 +33,7 @@ impl Default for Config {
             adaptive: true,
             path_cache_entries: mygraph_core::DEFAULT_PATH_CACHE_ENTRIES,
             tuning: Tuning::default(),
+            limits: Limits::default(),
         }
     }
 }
@@ -94,6 +98,28 @@ impl Config {
     /// the processors available). With 1, each query uses one thread.
     pub fn threads(mut self, threads: usize) -> Self {
         self.tuning.threads = threads.max(1);
+        self
+    }
+
+    /// Longest a statement may run (default: no limit). A longer one fails with
+    /// [`MyGraphError::LimitExceeded`] and changes nothing; in an explicit
+    /// transaction the earlier statements are kept. The wait for other
+    /// statements does not count, and neither do administrative statements.
+    /// The time is checked regularly but not constantly: sorting a long result
+    /// is not interrupted.
+    ///
+    /// [`MyGraphError::LimitExceeded`]: crate::MyGraphError::LimitExceeded
+    pub fn query_timeout(mut self, timeout: Duration) -> Self {
+        self.limits.timeout = Some(timeout);
+        self
+    }
+
+    /// Most rows each clause of a query may keep in memory (default: no
+    /// limit): rows found or unwound, groups, and the values of `collect()` and
+    /// `DISTINCT` aggregates. A query that needs more fails like one beyond
+    /// [`Config::query_timeout`]. Rows are counted, not bytes.
+    pub fn query_max_rows(mut self, rows: usize) -> Self {
+        self.limits.max_rows = Some(rows);
         self
     }
 

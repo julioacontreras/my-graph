@@ -19,7 +19,8 @@ pub enum Error {
 pub struct QueryError {
     /// Engine error kind: `Syntax`, `Semantic`, `Type`, `Execution`,
     /// `NotFound`, `AlreadyExists`, `InvalidName`, `Unsupported`,
-    /// `ConstraintViolation`, `Transaction`, `Storage`, `Corruption` or `Io`.
+    /// `ConstraintViolation`, `LimitExceeded`, `Transaction`, `Storage`,
+    /// `Corruption` or `Io`.
     pub code: String,
     pub message: String,
     /// Position of a syntax error (1-based).
@@ -43,6 +44,11 @@ impl QueryError {
     /// A write broke a unique or not-null constraint; the statement was undone.
     pub fn is_constraint_violation(&self) -> bool {
         self.code == "ConstraintViolation"
+    }
+
+    /// The statement went beyond a limit of the server; it was undone.
+    pub fn is_limit_exceeded(&self) -> bool {
+        self.code == "LimitExceeded"
     }
 
     pub fn is_transaction(&self) -> bool {

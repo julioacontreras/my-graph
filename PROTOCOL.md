@@ -94,7 +94,8 @@ Notes:
 
 `Syntax` (with `line` / `column`), `Semantic`, `Type`, `Execution`, `NotFound`,
 `AlreadyExists`, `InvalidName`, `Unsupported`, `ConstraintViolation`,
-`Transaction`, `Storage`, `Corruption`, `Io`. These are the `MyGraphError` variants. `Protocol` means
+`LimitExceeded` (the statement went beyond a limit of the server and was
+undone), `Transaction`, `Storage`, `Corruption`, `Io`. These are the `MyGraphError` variants. `Protocol` means
 the request itself was malformed.
 
 ## Concurrency in v0.1
