@@ -5,13 +5,14 @@
 //! WAL and as undo entries for rollback.
 
 use std::cmp::Ordering;
-use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
+use crate::adjacency::{AdjacencyList, Adjacents};
+use crate::cow_map::CowMap;
 use crate::error::{MyGraphError, Result};
-use crate::path_cache::{CachedPaths, PathCache, PathKey, SharedPathCache};
+use crate::path_cache::{CachedPaths, PathKey, SharedPathCache};
 use crate::props::{KeyInterner, Properties};
 use crate::slots::{IdBits, Slots};
 use crate::strategy::{StrategyState, Tier, Tuning};
@@ -54,30 +55,35 @@ pub type IdMap<K, V> = HashMap<K, V, BuildHasherDefault<IdHasher>>;
 /// A hash set of node or relationship ids.
 pub type IdSet<K> = HashSet<K, BuildHasherDefault<IdHasher>>;
 
-/// Maps label / relationship-type names to compact ids.
+/// Maps label / relationship-type names to compact ids. Copies share it until
+/// one of them adds a name.
 #[derive(Debug, Clone, Default)]
-pub struct Interner {
+pub struct Interner(Arc<Names>);
+
+#[derive(Debug, Clone, Default)]
+struct Names {
     names: Vec<String>,
     ids: HashMap<String, u32>,
 }
 
 impl Interner {
     pub fn intern(&mut self, name: &str) -> u32 {
-        if let Some(&id) = self.ids.get(name) {
+        if let Some(id) = self.get(name) {
             return id;
         }
-        let id = self.names.len() as u32;
-        self.names.push(name.to_string());
-        self.ids.insert(name.to_string(), id);
+        let new = Arc::make_mut(&mut self.0);
+        let id = new.names.len() as u32;
+        new.names.push(name.to_string());
+        new.ids.insert(name.to_string(), id);
         id
     }
 
     pub fn get(&self, name: &str) -> Option<u32> {
-        self.ids.get(name).copied()
+        self.0.ids.get(name).copied()
     }
 
     pub fn name(&self, id: u32) -> &str {
-        &self.names[id as usize]
+        &self.0.names[id as usize]
     }
 }
 
@@ -91,8 +97,10 @@ pub struct Node {
     pub properties: Properties,
     pub created_at: u64,
     pub updated_at: u64,
-    outgoing: Vec<Adjacent>,
-    incoming: Vec<Adjacent>,
+    outgoing: AdjacencyList,
+    incoming: AdjacencyList,
+    /// The length of both lists: searches ask for it at every node.
+    degree: usize,
 }
 
 /// One entry of a node's adjacency list. It repeats the relationship's type
@@ -147,17 +155,17 @@ impl PackedPair {
 
 impl Node {
     /// Relationships starting at this node, in creation order.
-    pub fn outgoing(&self) -> &[Adjacent] {
-        &self.outgoing
+    pub fn outgoing(&self) -> Adjacents<'_> {
+        self.outgoing.view()
     }
 
     /// Relationships ending at this node, in creation order.
-    pub fn incoming(&self) -> &[Adjacent] {
-        &self.incoming
+    pub fn incoming(&self) -> Adjacents<'_> {
+        self.incoming.view()
     }
 
     pub fn degree(&self) -> usize {
-        self.outgoing.len() + self.incoming.len()
+        self.degree
     }
 }
 
@@ -286,7 +294,7 @@ pub enum IndexKey {
     Bool(bool),
     Int(i64),
     Float(u64),
-    Str(String),
+    Str(Arc<str>),
 }
 
 impl IndexKey {
@@ -295,7 +303,7 @@ impl IndexKey {
             Value::Boolean(b) => IndexKey::Bool(*b),
             Value::Integer(i) => IndexKey::Int(*i),
             Value::Float(f) => Self::from_float(*f)?,
-            Value::String(s) => IndexKey::Str(s.clone()),
+            Value::String(s) => IndexKey::Str(s.as_str().into()),
             _ => return None,
         })
     }
@@ -369,7 +377,7 @@ impl ValueRange {
     #[allow(clippy::type_complexity)]
     fn keys(&self) -> Option<Option<(IndexKey, Option<IndexKey>)>> {
         let (low, high) = match self {
-            ValueRange::Prefix(p) => return Some(Some((IndexKey::Str(p.clone()), None))),
+            ValueRange::Prefix(p) => return Some(Some((IndexKey::Str(p.as_str().into()), None))),
             ValueRange::Between { low, high } => (low, high),
         };
         if [low, high].into_iter().flatten().any(Value::is_null) {
@@ -393,25 +401,30 @@ impl ValueRange {
                 float(low.map_or(f64::NEG_INFINITY, |k| k.number().next_down())),
                 Some(float(high.map_or(f64::INFINITY, |k| k.number()))),
             ),
-            _ => (low.unwrap_or(IndexKey::Str(String::new())), high),
+            _ => (low.unwrap_or(IndexKey::Str("".into())), high),
         };
         Some(high.as_ref().is_none_or(|h| low <= *h).then_some((low, high)))
     }
 }
 
 /// The nodes holding one indexed value. Most indexed keys are unique, so a
-/// single id is stored inline instead of in a `BTreeSet` (one tree node each).
+/// single id is stored inline instead of in a set (one block each).
 #[derive(Debug, Clone)]
 enum Postings {
     One(NodeId),
-    Many(BTreeSet<NodeId>),
+    Many(IdBits),
 }
 
 impl Postings {
     fn insert(&mut self, id: NodeId) {
         match self {
             Postings::One(x) if *x == id => {}
-            Postings::One(x) => *self = Postings::Many(BTreeSet::from([*x, id])),
+            Postings::One(x) => {
+                let mut set = IdBits::default();
+                set.insert(*x);
+                set.insert(id);
+                *self = Postings::Many(set);
+            }
             Postings::Many(set) => {
                 set.insert(id);
             }
@@ -423,11 +436,12 @@ impl Postings {
         match self {
             Postings::One(x) => *x == id,
             Postings::Many(set) => {
-                set.remove(&id);
+                set.remove(id);
                 match set.len() {
                     0 => true,
                     1 => {
-                        *self = Postings::One(*set.first().expect("len 1"));
+                        let last = set.iter().next().expect("len 1");
+                        *self = Postings::One(last);
                         false
                     }
                     _ => false,
@@ -447,7 +461,7 @@ impl Postings {
     fn to_vec(&self) -> Vec<NodeId> {
         match self {
             Postings::One(x) => vec![*x],
-            Postings::Many(set) => set.iter().copied().collect(),
+            Postings::Many(set) => set.to_vec(),
         }
     }
 }
@@ -456,17 +470,16 @@ impl Postings {
 #[derive(Debug, Clone, Default)]
 struct PropIndex {
     name: String,
-    entries: BTreeMap<IndexKey, Postings>,
+    entries: CowMap<IndexKey, Postings>,
 }
 
 impl PropIndex {
     fn insert(&mut self, value: &Value, id: NodeId) {
         if let Some(k) = IndexKey::from_value(value) {
-            match self.entries.entry(k) {
-                Entry::Occupied(mut e) => e.get_mut().insert(id),
-                Entry::Vacant(e) => {
-                    e.insert(Postings::One(id));
-                }
+            if self.entries.contains_key(&k) {
+                self.entries.get_mut(&k).expect("checked").insert(id);
+            } else {
+                self.entries.insert(k, Postings::One(id));
             }
         }
     }
@@ -483,15 +496,37 @@ impl PropIndex {
     /// index cannot answer.
     fn range<'a>(&'a self, range: &'a ValueRange) -> Option<impl Iterator<Item = &'a Postings> + 'a> {
         let keys = range.keys()?;
-        let within = keys.map(|(low, high)| match high {
-            Some(high) => self.entries.range(low..=high),
-            None => self.entries.range(low..),
+        let within = keys.map(|(low, high)| {
+            self.entries.iter_from(&low).take_while(move |(k, _)| high.as_ref().is_none_or(|h| *k <= h))
         });
         let in_prefix = move |k: &IndexKey| match (range, k) {
             (ValueRange::Prefix(p), IndexKey::Str(s)) => s.starts_with(p.as_str()),
             _ => true,
         };
         Some(within.into_iter().flatten().take_while(move |(k, _)| in_prefix(k)).map(|(_, p)| p))
+    }
+}
+
+/// The property indexes of each label, so node changes find theirs quickly.
+type PropIndexes = CowMap<LabelId, Arc<BTreeMap<String, PropIndex>>>;
+
+/// The index on `(label, key)`, to change it.
+fn index_mut<'a>(indexes: &'a mut PropIndexes, label: LabelId, key: &str) -> Option<&'a mut PropIndex> {
+    if !indexes.get(&label)?.contains_key(key) {
+        return None; // nothing to copy
+    }
+    Arc::make_mut(indexes.get_mut(&label)?).get_mut(key)
+}
+
+/// Calls `f` with every index of `label` and the value `props` has for it.
+fn for_each_index(indexes: &mut PropIndexes, label: LabelId, props: &Properties, f: impl Fn(&mut PropIndex, &Value)) {
+    if !indexes.get(&label).is_some_and(|m| m.keys().any(|key| props.contains_key(key))) {
+        return; // nothing to copy
+    }
+    for (key, idx) in Arc::make_mut(indexes.get_mut(&label).expect("checked")) {
+        if let Some(v) = props.get(key) {
+            f(idx, v);
+        }
     }
 }
 
@@ -504,6 +539,7 @@ pub struct IndexInfo {
     pub entries: usize,
 }
 
+/// Cloning a graph is cheap: the copies share what neither has changed since.
 #[derive(Debug, Clone)]
 pub struct Graph {
     schema_id: SchemaId,
@@ -513,17 +549,16 @@ pub struct Graph {
     rel_types: Interner,
     prop_keys: KeyInterner,
     /// One list for each combination of labels in use, shared by its nodes.
-    label_sets: HashSet<Arc<[LabelId]>>,
-    label_index: HashMap<LabelId, IdBits>,
+    label_sets: Arc<HashSet<Arc<[LabelId]>>>,
+    label_index: CowMap<LabelId, IdBits>,
     /// Relationship ids by type (automatic, like the label index).
-    rel_type_index: HashMap<RelTypeId, IdBits>,
-    /// Property indexes, grouped by label so node changes find theirs quickly.
-    prop_index: HashMap<LabelId, BTreeMap<String, PropIndex>>,
+    rel_type_index: CowMap<RelTypeId, IdBits>,
+    prop_index: PropIndexes,
     /// Constraints by name.
-    constraints: BTreeMap<String, ConstraintInfo>,
+    constraints: Arc<BTreeMap<String, ConstraintInfo>>,
     /// Results of shortest-path searches, kept valid by [`Graph::apply`].
     path_cache: SharedPathCache,
-    strategy: StrategyState,
+    strategy: Arc<StrategyState>,
 }
 
 fn node_not_found(id: NodeId) -> MyGraphError {
@@ -532,27 +567,6 @@ fn node_not_found(id: NodeId) -> MyGraphError {
 
 fn rel_not_found(id: RelId) -> MyGraphError {
     MyGraphError::NotFound(format!("relationship {id}"))
-}
-
-/// Removes `rel` from an adjacency list, keeping the order. Searches from the
-/// end: undoing a load and deleting a whole node both remove the newest first,
-/// which makes each removal constant time however many relationships there are.
-fn remove_adjacent(list: &mut Vec<Adjacent>, rel: RelId) {
-    if let Some(i) = list.iter().rposition(|a| a.rel() == rel) {
-        list.remove(i);
-        if list.capacity() > 8 && list.capacity() / 2 > list.len() {
-            list.shrink_to(list.len() + list.len() / 4);
-        }
-    }
-}
-
-/// Adds to an adjacency list. Most are short, and there are two per node, so
-/// they grow by a quarter instead of doubling.
-fn push_adjacent(list: &mut Vec<Adjacent>, a: Adjacent) {
-    if list.len() == list.capacity() {
-        list.reserve_exact((list.len() / 4).max(1));
-    }
-    list.push(a);
 }
 
 fn check_id(id: u64) -> Result<()> {
@@ -607,26 +621,26 @@ impl Graph {
             labels: Interner::default(),
             rel_types: Interner::default(),
             prop_keys: KeyInterner::default(),
-            label_sets: HashSet::new(),
-            label_index: HashMap::new(),
-            rel_type_index: HashMap::new(),
-            prop_index: HashMap::new(),
-            constraints: BTreeMap::new(),
+            label_sets: Arc::default(),
+            label_index: CowMap::default(),
+            rel_type_index: CowMap::default(),
+            prop_index: CowMap::default(),
+            constraints: Arc::default(),
             path_cache: SharedPathCache::default(),
-            strategy: StrategyState::default(),
+            strategy: Arc::default(),
         }
     }
 
     /// The cached answer to a shortest-path search, if still valid.
     pub fn cached_paths(&self, key: &PathKey) -> Option<CachedPaths> {
-        self.path_cache.lock().get(key)
+        self.path_cache.get(key)
     }
 
     /// Caches the answer to a shortest-path search run against this graph
     /// as it is now. Callers must only cache searches fully described by
     /// `key` (no relationship property filters, no excluded relationships).
     pub fn cache_paths(&self, key: PathKey, paths: CachedPaths) {
-        self.path_cache.lock().insert(key, paths);
+        self.path_cache.insert(key, paths);
     }
 
     /// Maximum number of cached shortest-path searches; 0 disables the cache.
@@ -637,9 +651,7 @@ impl Graph {
 
     /// (entries, hits, misses) of the shortest-path cache.
     pub fn path_cache_stats(&self) -> (usize, u64, u64) {
-        let c = self.path_cache.lock();
-        let (hits, misses) = c.stats();
-        (c.len(), hits, misses)
+        self.path_cache.stats()
     }
 
     /// The size class of this graph, which decides the strategies it may use.
@@ -651,8 +663,11 @@ impl Graph {
         &self.strategy
     }
 
-    fn path_cache(&mut self) -> &mut PathCache {
-        self.path_cache.get_mut()
+    /// Makes this copy the one that shortest-path searches are cached for:
+    /// call it when it replaces the graph it was cloned from. Until then its
+    /// changes do not touch the cache that both share.
+    pub fn publish(&self) {
+        self.path_cache.publish();
     }
 
     pub fn schema_id(&self) -> SchemaId {
@@ -709,11 +724,7 @@ impl Graph {
 
     /// Ids of the nodes carrying `label`, in ascending order (label index lookup).
     pub fn node_ids_with_label(&self, label: &str) -> Vec<NodeId> {
-        self.labels
-            .get(label)
-            .and_then(|l| self.label_index.get(&l))
-            .map(|set| set.iter().collect())
-            .unwrap_or_default()
+        self.labels.get(label).and_then(|l| self.label_index.get(&l)).map(IdBits::to_vec).unwrap_or_default()
     }
 
     /// Number of nodes carrying `label`.
@@ -785,7 +796,7 @@ impl Graph {
         for p in self.index_on(label, key)?.range(range)? {
             match p {
                 Postings::One(id) => ids.push(*id),
-                Postings::Many(set) => ids.extend(set),
+                Postings::Many(set) => ids.extend(set.iter()),
             }
         }
         ids.sort_unstable();
@@ -815,7 +826,7 @@ impl Graph {
                     name: idx.name.clone(),
                     label: self.labels.name(*l).to_string(),
                     key: k.clone(),
-                    entries: idx.entries.values().map(Postings::len).sum(),
+                    entries: idx.entries.iter().map(|(_, p)| p.len()).sum(),
                 })
             })
             .collect();
@@ -942,7 +953,7 @@ impl Graph {
             return Arc::clone(set);
         }
         let set: Arc<[LabelId]> = labels.into();
-        self.label_sets.insert(Arc::clone(&set));
+        Arc::make_mut(&mut self.label_sets).insert(Arc::clone(&set));
         set
     }
 
@@ -954,22 +965,12 @@ impl Graph {
     }
 
     fn index_node(&mut self, label: LabelId, id: NodeId) {
-        let Some(indexes) = self.prop_index.get_mut(&label) else { return };
         let Some(node) = self.nodes.get(id) else { return };
-        for (key, idx) in indexes.iter_mut() {
-            if let Some(v) = node.properties.get(key) {
-                idx.insert(v, id);
-            }
-        }
+        for_each_index(&mut self.prop_index, label, &node.properties, |idx, v| idx.insert(v, id));
     }
 
     fn unindex_node(&mut self, label: LabelId, id: NodeId, props: &Properties) {
-        let Some(indexes) = self.prop_index.get_mut(&label) else { return };
-        for (key, idx) in indexes.iter_mut() {
-            if let Some(v) = props.get(key) {
-                idx.remove(v, id);
-            }
-        }
+        for_each_index(&mut self.prop_index, label, props, |idx, v| idx.remove(v, id));
     }
 
     pub fn node_has_label(&self, node: &Node, label: &str) -> bool {
@@ -1012,7 +1013,7 @@ impl Graph {
                     let lid = self.labels.intern(name);
                     if !label_ids.contains(&lid) {
                         label_ids.push(lid);
-                        self.label_index.entry(lid).or_default().insert(*id);
+                        self.label_index.get_or_default(lid).insert(*id);
                     }
                 }
                 let label_ids = self.label_set(&label_ids);
@@ -1023,8 +1024,9 @@ impl Graph {
                         properties,
                         created_at: *created_at,
                         updated_at: *updated_at,
-                        outgoing: Vec::new(),
-                        incoming: Vec::new(),
+                        outgoing: AdjacencyList::Empty,
+                        incoming: AdjacencyList::Empty,
+                        degree: 0,
                     },
                 );
                 for l in label_ids.iter() {
@@ -1068,10 +1070,14 @@ impl Graph {
                 let properties = Properties::from_map(clean_properties(properties)?, &mut self.prop_keys);
                 let type_id = self.rel_types.intern(rel_type);
                 let adj = |other| Adjacent::new(*id, other, type_id);
-                push_adjacent(&mut self.nodes.get_mut(*start).expect("checked").outgoing, adj(*end));
-                push_adjacent(&mut self.nodes.get_mut(*end).expect("checked").incoming, adj(*start));
-                self.rel_type_index.entry(type_id).or_default().insert(*id);
-                self.path_cache().relationship_created(type_id);
+                let node = self.nodes.get_mut(*start).expect("checked");
+                node.outgoing.push(adj(*end));
+                node.degree += 1;
+                let node = self.nodes.get_mut(*end).expect("checked");
+                node.incoming.push(adj(*start));
+                node.degree += 1;
+                self.rel_type_index.get_or_default(type_id).insert(*id);
+                self.path_cache.relationship_created(type_id);
                 self.relationships
                     .insert(*id, Relationship { ends: PackedPair::new(*start, *end), rel_type: type_id, properties });
                 Ok(Some(Change::DeleteRelationship { id: *id }))
@@ -1079,15 +1085,17 @@ impl Graph {
             Change::DeleteRelationship { id } => {
                 let rel = self.relationships.remove(*id).ok_or_else(|| rel_not_found(*id))?;
                 if let Some(n) = self.nodes.get_mut(rel.start_node()) {
-                    remove_adjacent(&mut n.outgoing, *id);
+                    n.outgoing.remove(*id);
+                    n.degree -= 1;
                 }
                 if let Some(n) = self.nodes.get_mut(rel.end_node()) {
-                    remove_adjacent(&mut n.incoming, *id);
+                    n.incoming.remove(*id);
+                    n.degree -= 1;
                 }
                 if let Some(set) = self.rel_type_index.get_mut(&rel.rel_type) {
                     set.remove(*id);
                 }
-                self.path_cache().relationship_deleted(*id);
+                self.path_cache.relationship_deleted(*id);
                 Ok(Some(Change::CreateRelationship {
                     id: *id,
                     start: rel.start_node(),
@@ -1105,7 +1113,7 @@ impl Graph {
                 };
                 let old_ts = std::mem::replace(&mut node.updated_at, *ts);
                 for l in node.labels.iter() {
-                    if let Some(idx) = self.prop_index.get_mut(l).and_then(|m| m.get_mut(key)) {
+                    if let Some(idx) = index_mut(&mut self.prop_index, *l, key) {
                         if let Some(o) = &old {
                             idx.remove(o, *id);
                         }
@@ -1124,7 +1132,7 @@ impl Graph {
                     None => rel.properties.remove(key, &mut self.prop_keys),
                 };
                 let rel_type = rel.rel_type;
-                self.path_cache.get_mut().relationship_property_set(*id, rel_type, key, old.as_ref(), value.as_ref());
+                self.path_cache.relationship_property_set(*id, rel_type, key, old.as_ref(), value.as_ref());
                 Ok(Some(Change::SetRelationshipProperty { id: *id, key: key.clone(), value: old }))
             }
             Change::AddLabel { id, label, ts } => {
@@ -1136,7 +1144,7 @@ impl Graph {
                 let labels: Vec<LabelId> = node.labels.iter().copied().chain([lid]).collect();
                 let old_ts = std::mem::replace(&mut node.updated_at, *ts);
                 self.set_labels(*id, &labels);
-                self.label_index.entry(lid).or_default().insert(*id);
+                self.label_index.get_or_default(lid).insert(*id);
                 self.index_node(lid, *id);
                 Ok(Some(Change::RemoveLabel { id: *id, label: label.clone(), ts: old_ts }))
             }
@@ -1165,13 +1173,13 @@ impl Graph {
                     return Err(MyGraphError::AlreadyExists(format!("index `{name}`")));
                 }
                 let lid = self.labels.intern(label);
-                let mut idx = PropIndex { name: name.clone(), entries: BTreeMap::new() };
+                let mut idx = PropIndex { name: name.clone(), entries: CowMap::default() };
                 for nid in self.label_index.get(&lid).into_iter().flat_map(IdBits::iter) {
                     if let Some(v) = self.nodes.get(nid).and_then(|n| n.properties.get(key)) {
                         idx.insert(v, nid);
                     }
                 }
-                self.prop_index.entry(lid).or_default().insert(key.clone(), idx);
+                Arc::make_mut(self.prop_index.get_or_default(lid)).insert(key.clone(), idx);
                 Ok(Some(Change::DropIndex { label: label.clone(), key: key.clone() }))
             }
             Change::DropIndex { label, key } => {
@@ -1180,8 +1188,11 @@ impl Graph {
                         "index on :{label}({key}) is used by constraint `{name}`; drop the constraint first"
                     )));
                 }
-                let removed =
-                    self.labels.get(label).and_then(|l| self.prop_index.get_mut(&l)).and_then(|m| m.remove(key));
+                let removed = self
+                    .labels
+                    .get(label)
+                    .and_then(|l| self.prop_index.get_mut(&l))
+                    .and_then(|m| Arc::make_mut(m).remove(key));
                 let idx = removed.ok_or_else(|| MyGraphError::NotFound(format!("index on :{label}({key})")))?;
                 Ok(Some(Change::CreateIndex { name: idx.name, label: label.clone(), key: key.clone() }))
             }
@@ -1213,12 +1224,11 @@ impl Graph {
                         self.check_node(&info, lid, nid, value)?;
                     }
                 }
-                self.constraints.insert(name.clone(), info);
+                Arc::make_mut(&mut self.constraints).insert(name.clone(), info);
                 Ok(Some(Change::DropConstraint { name: name.clone() }))
             }
             Change::DropConstraint { name } => {
-                let c = self
-                    .constraints
+                let c = Arc::make_mut(&mut self.constraints)
                     .remove(name)
                     .ok_or_else(|| MyGraphError::NotFound(format!("constraint `{name}`")))?;
                 Ok(Some(Change::CreateConstraint {
@@ -1262,8 +1272,8 @@ mod tests {
         };
         undo.push(g.apply(&rel).unwrap().unwrap());
         let adj = |other| Adjacent::new(7, other, g.rel_type_id("KNOWS").unwrap());
-        assert_eq!(g.node(1).unwrap().outgoing(), &[adj(2)]);
-        assert_eq!(g.node(2).unwrap().incoming(), &[adj(1)]);
+        assert_eq!(g.node(1).unwrap().outgoing().iter().collect::<Vec<_>>(), [&adj(2)]);
+        assert_eq!(g.node(2).unwrap().incoming().iter().collect::<Vec<_>>(), [&adj(1)]);
         assert_eq!(g.relationship_ids_with_type("KNOWS").collect::<Vec<_>>(), vec![7]);
         assert_eq!(g.rel_type_count("KNOWS"), 1);
         assert_eq!(g.node_ids_with_label("User"), vec![1, 2]);
@@ -1282,7 +1292,7 @@ mod tests {
     fn stored_elements_are_compact_and_ids_have_a_limit() {
         assert_eq!(std::mem::size_of::<Adjacent>(), 16);
         assert_eq!(std::mem::size_of::<Option<Relationship>>(), 32);
-        assert_eq!(std::mem::size_of::<Option<Node>>(), 88);
+        assert_eq!(std::mem::size_of::<Option<Node>>(), 96);
         let a = Adjacent::new(MAX_ID, MAX_ID - (1 << 40), 3);
         assert_eq!((a.rel(), a.other(), a.rel_type), (MAX_ID, MAX_ID - (1 << 40), 3));
         let mut g = Graph::new(0);

@@ -23,7 +23,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::graph::{IdMap, NodeId, RelId, RelTypeId};
 use crate::value::Value;
@@ -78,6 +78,8 @@ pub struct PathCache {
     tick: u64,
     hits: u64,
     misses: u64,
+    /// How many [`Event`]s of the graph it has seen.
+    version: u64,
 }
 
 /// Default number of cached searches per graph.
@@ -86,13 +88,6 @@ pub const DEFAULT_PATH_CACHE_ENTRIES: usize = 10_000;
 impl Default for PathCache {
     fn default() -> Self {
         PathCache::new(DEFAULT_PATH_CACHE_ENTRIES)
-    }
-}
-
-impl Clone for PathCache {
-    /// A clone starts empty: cached answers belong to the original graph's history.
-    fn clone(&self) -> Self {
-        PathCache::new(self.capacity)
     }
 }
 
@@ -112,6 +107,7 @@ impl PathCache {
             tick: 0,
             hits: 0,
             misses: 0,
+            version: 0,
         }
     }
 
@@ -206,6 +202,13 @@ impl PathCache {
         lighter > at
     }
 
+    /// Drops every entry.
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.by_key.clear();
+        self.by_rel.clear();
+    }
+
     fn remove(&mut self, slot: u64) {
         let Some(entry) = self.slots.remove(&slot) else { return };
         self.by_key.remove(&entry.key);
@@ -245,17 +248,165 @@ impl PathCache {
 
     // ---- notifications from Graph::apply ----
 
-    pub(crate) fn relationship_created(&mut self, rel_type: RelTypeId) {
-        if self.slots.is_empty() {
-            return;
+    fn apply(&mut self, event: &Event) {
+        match event {
+            Event::Created(rel_type) if !self.slots.is_empty() => {
+                self.clock += 1;
+                self.created.insert(*rel_type, self.clock);
+                self.created_any = self.clock;
+            }
+            Event::Deleted(rel) => self.drop_using(*rel, None),
+            Event::Heavier(rel, key) => self.drop_using(*rel, Some(key)),
+            Event::Lighter(rel_type, key) if !self.slots.is_empty() => {
+                self.clock += 1;
+                let (by_type, any) = self.lighter.entry(key.to_string()).or_default();
+                by_type.insert(*rel_type, self.clock);
+                *any = self.clock;
+            }
+            Event::Created(_) | Event::Lighter(..) => {}
         }
-        self.clock += 1;
-        self.created.insert(rel_type, self.clock);
-        self.created_any = self.clock;
+    }
+}
+
+/// A change to a graph that can alter a cached answer.
+#[derive(Debug, Clone)]
+enum Event {
+    Created(RelTypeId),
+    Deleted(RelId),
+    /// The weight in this property went up.
+    Heavier(RelId, String),
+    /// It went down, or became missing or invalid.
+    Lighter(RelTypeId, String),
+}
+
+/// Events kept for [`SharedPathCache::publish`]. With more, it is cheaper to
+/// start again with an empty cache.
+const MAX_PENDING: usize = 4_096;
+
+/// The [`PathCache`] of a graph and of its copies. It has the answers for one
+/// of them: the last one published. Only copies with the same history, or
+/// with changes that do not matter here, can use it. The changes of the others
+/// wait in each of them until it is published.
+#[derive(Debug)]
+pub struct SharedPathCache {
+    shared: Arc<Shared>,
+    /// How many events this copy has gone through.
+    version: u64,
+    /// The last of them. Those the cache has not seen are here, unless there
+    /// were more than [`MAX_PENDING`].
+    pending: Vec<Event>,
+}
+
+#[derive(Debug)]
+struct Shared {
+    cache: Mutex<PathCache>,
+    /// Copy of the capacity, so applying the configured size on every
+    /// statement does not lock the cache.
+    capacity: AtomicUsize,
+}
+
+impl Shared {
+    /// The cache stays usable after a panic elsewhere: every operation leaves
+    /// it consistent, and a wrong answer is impossible because entries are
+    /// only ever dropped.
+    fn lock(&self) -> MutexGuard<'_, PathCache> {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Default for SharedPathCache {
+    fn default() -> Self {
+        let capacity = AtomicUsize::new(DEFAULT_PATH_CACHE_ENTRIES);
+        let shared = Arc::new(Shared { cache: Mutex::new(PathCache::default()), capacity });
+        SharedPathCache { shared, version: 0, pending: Vec::new() }
+    }
+}
+
+impl Clone for SharedPathCache {
+    fn clone(&self) -> Self {
+        let seen = if self.pending.is_empty() { self.version } else { self.shared.lock().version };
+        let missing = usize::try_from(self.version.saturating_sub(seen)).unwrap_or(usize::MAX);
+        let pending = self.pending[self.pending.len().saturating_sub(missing)..].to_vec();
+        SharedPathCache { shared: Arc::clone(&self.shared), version: self.version, pending }
+    }
+}
+
+impl SharedPathCache {
+    /// Applies a capacity; only locks when it changes.
+    pub fn set_capacity(&self, entries: usize) {
+        if self.shared.capacity.load(Ordering::Relaxed) != entries {
+            let mut cache = self.shared.lock();
+            cache.set_capacity(entries);
+            self.shared.capacity.store(entries, Ordering::Relaxed);
+        }
+    }
+
+    /// The cached answer for `key` in this copy.
+    pub fn get(&self, key: &PathKey) -> Option<CachedPaths> {
+        let mut cache = self.shared.lock();
+        if cache.version != self.version {
+            cache.misses += 1;
+            return None;
+        }
+        cache.get(key)
+    }
+
+    /// Stores the answer to `key` in this copy, unless another was published.
+    pub fn insert(&self, key: PathKey, paths: CachedPaths) {
+        let mut cache = self.shared.lock();
+        if cache.version == self.version {
+            cache.insert(key, paths);
+        }
+    }
+
+    /// (entries, hits, misses).
+    pub fn stats(&self) -> (usize, u64, u64) {
+        let cache = self.shared.lock();
+        let (hits, misses) = cache.stats();
+        (cache.len(), hits, misses)
+    }
+
+    /// Makes the cache valid for this copy, and no longer for the one
+    /// published before if this one has changes that matter.
+    pub fn publish(&self) {
+        if self.pending.is_empty() {
+            return; // no changes, or all made with the cache at hand
+        }
+        let mut cache = self.shared.lock();
+        let missing = usize::try_from(self.version.saturating_sub(cache.version)).unwrap_or(usize::MAX);
+        match self.pending.len().checked_sub(missing) {
+            Some(seen) => self.pending[seen..].iter().for_each(|event| cache.apply(event)),
+            None => cache.clear(),
+        }
+        cache.version = cache.version.max(self.version);
+    }
+
+    fn record(&mut self, event: Event) {
+        self.version += 1;
+        // without copies there is nobody to keep the old answers for
+        if let Some(shared) = Arc::get_mut(&mut self.shared) {
+            let cache = shared.cache.get_mut().unwrap_or_else(|e| e.into_inner());
+            if cache.version + 1 == self.version {
+                cache.apply(&event);
+                cache.version = self.version;
+                self.pending.clear(); // it had seen them all
+                return;
+            }
+        }
+        if self.pending.len() >= MAX_PENDING {
+            self.pending.clear();
+        }
+        self.pending.push(event);
+    }
+
+    // ---- notifications from Graph::apply ----
+
+    pub(crate) fn relationship_created(&mut self, rel_type: RelTypeId) {
+        self.record(Event::Created(rel_type));
     }
 
     pub(crate) fn relationship_deleted(&mut self, rel: RelId) {
-        self.drop_using(rel, None);
+        self.record(Event::Deleted(rel));
     }
 
     /// Property `key` of relationship `rel` (of type `rel_type`) went from
@@ -268,9 +419,6 @@ impl PathCache {
         old: Option<&Value>,
         new: Option<&Value>,
     ) {
-        if self.slots.is_empty() {
-            return;
-        }
         let weight = |v: Option<&Value>| match v {
             Some(Value::Integer(i)) if *i >= 0 => Some(*i as f64),
             Some(Value::Float(f)) if f.is_finite() && *f >= 0.0 => Some(*f),
@@ -279,63 +427,10 @@ impl PathCache {
         match (weight(old), weight(new)) {
             (Some(o), Some(n)) if n == o => {}
             // only paths through `rel` can get worse
-            (Some(o), Some(n)) if n > o => self.drop_using(rel, Some(key)),
+            (Some(o), Some(n)) if n > o => self.record(Event::Heavier(rel, key.to_string())),
             // lighter, negative, missing or not a number: any weighted answer may change
-            _ => {
-                self.clock += 1;
-                let (by_type, any) = self.lighter.entry(key.to_string()).or_default();
-                by_type.insert(rel_type, self.clock);
-                *any = self.clock;
-            }
+            _ => self.record(Event::Lighter(rel_type, key.to_string())),
         }
-    }
-}
-
-/// A [`PathCache`] a graph can update while queries only hold `&Graph`.
-#[derive(Debug)]
-pub struct SharedPathCache {
-    cache: Mutex<PathCache>,
-    /// Copy of the capacity, so applying the configured size on every
-    /// statement does not lock the cache.
-    capacity: AtomicUsize,
-}
-
-impl Default for SharedPathCache {
-    fn default() -> Self {
-        SharedPathCache {
-            cache: Mutex::new(PathCache::default()),
-            capacity: AtomicUsize::new(DEFAULT_PATH_CACHE_ENTRIES),
-        }
-    }
-}
-
-impl Clone for SharedPathCache {
-    fn clone(&self) -> Self {
-        let cache = self.lock().clone();
-        SharedPathCache { capacity: AtomicUsize::new(cache.capacity()), cache: Mutex::new(cache) }
-    }
-}
-
-impl SharedPathCache {
-    /// Applies a capacity; only locks when it changes.
-    pub fn set_capacity(&self, entries: usize) {
-        if self.capacity.load(Ordering::Relaxed) != entries {
-            let mut cache = self.lock();
-            cache.set_capacity(entries);
-            self.capacity.store(entries, Ordering::Relaxed);
-        }
-    }
-
-    /// The cache stays usable after a panic elsewhere: every operation leaves
-    /// it consistent, and a wrong answer is impossible because entries are
-    /// only ever dropped.
-    pub fn lock(&self) -> MutexGuard<'_, PathCache> {
-        self.cache.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Direct access when the graph is borrowed mutably (no locking).
-    pub fn get_mut(&mut self) -> &mut PathCache {
-        self.cache.get_mut().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -367,7 +462,7 @@ mod tests {
         c.insert(key(1, vec![], None), path(&[10]));
         c.insert(key(2, vec![7], None), path(&[11]));
         c.insert(key(3, vec![8], None), Vec::new()); // no path
-        c.relationship_created(8);
+        c.apply(&Event::Created(8));
         assert!(c.get(&key(1, vec![], None)).is_none(), "any type admits the new relationship");
         assert!(c.get(&key(2, vec![7], None)).is_some());
         assert!(c.get(&key(3, vec![8], None)).is_none(), "a new relationship may open a path");
@@ -382,7 +477,7 @@ mod tests {
         c.insert(key(1, vec![], None), path(&[10, 11]));
         c.insert(key(2, vec![], None), path(&[12]));
         c.insert(key(3, vec![], None), Vec::new());
-        c.relationship_deleted(11);
+        c.apply(&Event::Deleted(11));
         assert!(c.get(&key(1, vec![], None)).is_none());
         assert!(c.get(&key(2, vec![], None)).is_some());
         assert_eq!(c.get(&key(3, vec![], None)), Some(Vec::new()), "no path stays no path");
@@ -391,7 +486,7 @@ mod tests {
 
     #[test]
     fn weight_changes() {
-        let mut c = PathCache::new(10);
+        let mut c = SharedPathCache::default();
         let cost = |s| key(s, vec![], Some("cost"));
         c.insert(cost(1), path(&[10]));
         c.insert(cost(2), path(&[20]));
@@ -435,5 +530,61 @@ mod tests {
         assert!(c.is_empty());
         c.insert(key(5, vec![], None), path(&[5]));
         assert!(c.is_empty(), "capacity 0 disables the cache");
+    }
+
+    #[test]
+    fn each_copy_only_gets_its_own_answers() {
+        let k = |s| key(s, vec![], None);
+        let first = SharedPathCache::default();
+        first.insert(k(1), path(&[10]));
+        first.insert(k(2), path(&[20]));
+
+        // a copy without changes shares the answers; with them, it waits
+        let mut second = first.clone();
+        assert!(second.get(&k(1)).is_some());
+        second.relationship_deleted(10);
+        assert!(second.get(&k(1)).is_none() && second.get(&k(2)).is_none());
+        second.insert(k(3), path(&[30]));
+        assert!(first.get(&k(3)).is_none(), "an answer of a copy nobody else sees");
+        assert!(first.get(&k(1)).is_some(), "the original has not changed");
+
+        // a third one, from the second before it is published
+        let mut third = second.clone();
+        third.relationship_deleted(20);
+        second.publish();
+        assert!(second.get(&k(1)).is_none() && second.get(&k(2)).is_some());
+        assert!(first.get(&k(2)).is_none(), "the old copy no longer uses the cache");
+        first.insert(k(1), path(&[10]));
+        assert!(second.get(&k(1)).is_none(), "nor adds old answers to it");
+        second.insert(k(4), path(&[40]));
+        third.publish();
+        assert!(third.get(&k(2)).is_none() && third.get(&k(4)).is_some());
+
+        // one that is thrown away leaves no trace
+        let mut lost = third.clone();
+        lost.relationship_created(0);
+        drop(lost);
+        let mut fourth = third.clone();
+        fourth.relationship_deleted(99);
+        fourth.publish();
+        assert!(fourth.get(&k(4)).is_some());
+
+        // too many changes to remember
+        let mut fifth = fourth.clone();
+        (0..=MAX_PENDING as u64).for_each(|i| fifth.relationship_deleted(1_000 + i));
+        fifth.publish();
+        assert!(fifth.get(&k(4)).is_none());
+        fifth.insert(k(4), path(&[40]));
+        drop((first, second, third, fourth));
+
+        // and alone again, the changes reach the cache at once
+        fifth.clone().relationship_deleted(40);
+        assert!(fifth.get(&k(4)).is_some());
+        let mut alone = fifth.clone();
+        drop(fifth);
+        alone.relationship_deleted(1);
+        assert!(alone.pending.is_empty() && alone.get(&k(4)).is_some());
+        alone.relationship_deleted(40);
+        assert!(alone.get(&k(4)).is_none());
     }
 }

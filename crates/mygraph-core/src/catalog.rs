@@ -1,6 +1,7 @@
 //! Instance catalog: databases, their schemas, and id allocation.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::error::{MyGraphError, Result};
 use crate::graph::{Change, Graph, NodeId, RelId, SchemaId};
@@ -54,7 +55,7 @@ pub struct GraphDatabase {
     pub name: String,
     pub next_schema_id: SchemaId,
     pub ids: IdAllocator,
-    schemas: BTreeMap<String, Schema>,
+    schemas: BTreeMap<String, Arc<Schema>>,
 }
 
 pub fn validate_name(kind: &str, name: &str) -> Result<()> {
@@ -90,11 +91,12 @@ impl GraphDatabase {
     pub fn schema(&self, name: &str) -> Result<&Schema> {
         self.schemas
             .get(name)
+            .map(|s| &**s)
             .ok_or_else(|| MyGraphError::NotFound(format!("schema `{name}` in database `{}`", self.name)))
     }
 
     pub fn schemas(&self) -> impl Iterator<Item = &Schema> + '_ {
-        self.schemas.values()
+        self.schemas.values().map(|s| &**s)
     }
 
     pub fn add_schema(&mut self, name: &str) -> Result<SchemaId> {
@@ -104,7 +106,7 @@ impl GraphDatabase {
         }
         let id = self.next_schema_id;
         self.next_schema_id += 1;
-        self.schemas.insert(name.to_string(), Schema { id, name: name.to_string(), graph: Graph::new(id) });
+        self.schemas.insert(name.to_string(), Arc::new(Schema { id, name: name.to_string(), graph: Graph::new(id) }));
         Ok(id)
     }
 
@@ -113,7 +115,7 @@ impl GraphDatabase {
         if schema.id >= self.next_schema_id {
             self.next_schema_id = schema.id + 1;
         }
-        self.schemas.insert(schema.name.clone(), schema);
+        self.schemas.insert(schema.name.clone(), Arc::new(schema));
     }
 
     pub fn drop_schema(&mut self, name: &str) -> Result<()> {
@@ -127,7 +129,7 @@ impl GraphDatabase {
             .schemas
             .get_mut(schema)
             .ok_or_else(|| MyGraphError::NotFound(format!("schema `{schema}` in database `{db_name}`")))?;
-        Ok((&mut s.graph, &mut self.ids))
+        Ok((&mut Arc::make_mut(s).graph, &mut self.ids))
     }
 
     /// Applies a change (replay path), keeping the id allocator ahead of seen ids.
@@ -149,9 +151,10 @@ pub enum Op {
     Graph { database: String, schema: String, change: Change },
 }
 
+/// Cloning it is cheap: the copies share the graphs that neither has changed.
 #[derive(Debug, Clone)]
 pub struct Catalog {
-    databases: BTreeMap<String, GraphDatabase>,
+    databases: BTreeMap<String, Arc<GraphDatabase>>,
     next_database_id: u32,
 }
 
@@ -173,6 +176,11 @@ impl Catalog {
         Catalog { databases: BTreeMap::new(), next_database_id: 0 }
     }
 
+    /// See [`Graph::publish`].
+    pub fn publish(&self) {
+        self.databases().flat_map(GraphDatabase::schemas).for_each(|s| s.graph.publish());
+    }
+
     pub fn next_database_id(&self) -> u32 {
         self.next_database_id
     }
@@ -182,7 +190,7 @@ impl Catalog {
         if db.id >= self.next_database_id {
             self.next_database_id = db.id + 1;
         }
-        self.databases.insert(db.name.clone(), db);
+        self.databases.insert(db.name.clone(), Arc::new(db));
     }
 
     pub fn set_next_database_id(&mut self, id: u32) {
@@ -190,15 +198,18 @@ impl Catalog {
     }
 
     pub fn database(&self, name: &str) -> Result<&GraphDatabase> {
-        self.databases.get(name).ok_or_else(|| MyGraphError::NotFound(format!("database `{name}`")))
+        self.databases.get(name).map(|db| &**db).ok_or_else(|| MyGraphError::NotFound(format!("database `{name}`")))
     }
 
     pub fn database_mut(&mut self, name: &str) -> Result<&mut GraphDatabase> {
-        self.databases.get_mut(name).ok_or_else(|| MyGraphError::NotFound(format!("database `{name}`")))
+        self.databases
+            .get_mut(name)
+            .map(Arc::make_mut)
+            .ok_or_else(|| MyGraphError::NotFound(format!("database `{name}`")))
     }
 
     pub fn databases(&self) -> impl Iterator<Item = &GraphDatabase> + '_ {
-        self.databases.values()
+        self.databases.values().map(|db| &**db)
     }
 
     /// Checks that `op` can be applied, without modifying anything.
@@ -233,7 +244,7 @@ impl Catalog {
             Op::CreateDatabase { name } => {
                 let id = self.next_database_id;
                 self.next_database_id += 1;
-                self.databases.insert(name.clone(), GraphDatabase::new(id, name));
+                self.databases.insert(name.clone(), Arc::new(GraphDatabase::new(id, name)));
             }
             Op::DropDatabase { name } => {
                 self.databases.remove(name);

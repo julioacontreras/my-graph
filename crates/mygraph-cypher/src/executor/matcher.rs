@@ -180,8 +180,8 @@ fn adjacent(env: &Env<'_>, p: &PathPattern, row: &Row) -> Result<Option<bool>> {
     };
     env.meter.work(1 + near.degree())?;
     Ok(Some(
-        (direction != Direction::Incoming && near.outgoing().iter().any(matches))
-            || (direction != Direction::Outgoing && near.incoming().iter().any(matches)),
+        (direction != Direction::Incoming && near.outgoing().any(matches))
+            || (direction != Direction::Outgoing && near.incoming().any(matches)),
     ))
 }
 
@@ -1636,7 +1636,10 @@ impl<'a> StepCtx<'a> {
         let outgoing = outgoing.iter().filter(|_| dir != Direction::Incoming);
         // a self-loop is already listed among the outgoing relationships
         let incoming = incoming.iter().filter(|_| dir == Direction::Incoming || (dir == Direction::Both && cur != end));
-        outgoing.chain(incoming).filter(ok).map(|a| (a.rel(), end)).collect()
+        let mut found = Vec::new();
+        // `for_each` goes through each block in a tight loop; `collect` would not
+        outgoing.chain(incoming).filter(ok).for_each(|a| found.push((a.rel(), end)));
+        found
     }
 
     /// Like [`StepCtx::edges`], following `dir` instead of the pattern's direction.

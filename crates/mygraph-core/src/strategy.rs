@@ -97,13 +97,6 @@ pub struct StrategyState {
     parallel_queries: AtomicU64,
 }
 
-impl Clone for StrategyState {
-    /// A clone starts over, like the caches of a cloned graph.
-    fn clone(&self) -> Self {
-        StrategyState::default()
-    }
-}
-
 impl StrategyState {
     /// Updates and returns the class. The graph cannot change meanwhile, so
     /// concurrent readers agree.

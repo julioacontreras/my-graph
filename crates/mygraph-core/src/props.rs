@@ -16,8 +16,12 @@ use crate::value::{PropertyMap, Value};
 type Keys = Arc<[Arc<str>]>;
 
 /// Shares one allocation per distinct property key and list of keys.
+/// Copies share it until one of them adds a key or a list.
 #[derive(Debug, Clone, Default)]
-pub struct KeyInterner {
+pub struct KeyInterner(Arc<Interned>);
+
+#[derive(Debug, Clone, Default)]
+struct Interned {
     keys: HashSet<Arc<str>>,
     lists: HashSet<Keys>,
     /// How many lists there may be before those no longer used are dropped.
@@ -26,36 +30,38 @@ pub struct KeyInterner {
 
 impl KeyInterner {
     pub fn intern(&mut self, key: &str) -> Arc<str> {
-        if let Some(k) = self.keys.get(key) {
+        if let Some(k) = self.0.keys.get(key) {
             return Arc::clone(k);
         }
         let k: Arc<str> = Arc::from(key);
-        self.keys.insert(Arc::clone(&k));
+        Arc::make_mut(&mut self.0).keys.insert(Arc::clone(&k));
         k
     }
 
     fn list(&mut self, keys: Vec<Arc<str>>) -> Keys {
-        if let Some(list) = self.lists.get(&keys[..]) {
+        if let Some(list) = self.0.lists.get(&keys[..]) {
             return Arc::clone(list);
         }
-        if self.lists.len() >= self.max_lists.max(64) {
-            self.lists.retain(|list| Arc::strong_count(list) > 1);
-            self.max_lists = self.lists.len() * 2;
+        let interned = Arc::make_mut(&mut self.0);
+        if interned.lists.len() >= interned.max_lists.max(64) {
+            interned.lists.retain(|list| Arc::strong_count(list) > 1);
+            interned.max_lists = interned.lists.len() * 2;
         }
         let list: Keys = keys.into();
-        self.lists.insert(Arc::clone(&list));
+        interned.lists.insert(Arc::clone(&list));
         list
     }
 
     /// Every key interned so far, in no particular order.
     pub fn names(&self) -> impl Iterator<Item = &str> + '_ {
-        self.keys.iter().map(|k| &**k)
+        self.0.keys.iter().map(|k| &**k)
     }
 }
 
-/// The properties of a stored node or relationship, sorted by key.
+/// The properties of a stored node or relationship, sorted by key. Copies share
+/// them until one of them changes.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct Properties(Option<Box<Entries>>);
+pub struct Properties(Option<Arc<Entries>>);
 
 /// At least one, with a value for each key.
 #[derive(Debug, Clone, PartialEq)]
@@ -73,11 +79,12 @@ impl Properties {
     }
 
     fn new(names: Vec<Arc<str>>, values: Vec<Value>, keys: &mut KeyInterner) -> Self {
-        Properties((!names.is_empty()).then(|| Box::new(Entries { keys: keys.list(names), values: values.into() })))
+        Properties((!names.is_empty()).then(|| Arc::new(Entries { keys: keys.list(names), values: values.into() })))
     }
 
     fn take(&mut self) -> (Vec<Arc<str>>, Vec<Value>) {
-        self.0.take().map(|e| (e.keys.to_vec(), e.values.into_vec())).unwrap_or_default()
+        let taken = self.0.take().map(Arc::unwrap_or_clone);
+        taken.map(|e| (e.keys.to_vec(), e.values.into_vec())).unwrap_or_default()
     }
 
     fn find(&self, key: &str) -> Result<usize, usize> {
@@ -123,7 +130,7 @@ impl Properties {
     /// Sets `key` and returns the previous value.
     pub fn insert(&mut self, key: &str, value: Value, keys: &mut KeyInterner) -> Option<Value> {
         match (self.find(key), &mut self.0) {
-            (Ok(i), Some(e)) => Some(std::mem::replace(&mut e.values[i], value)),
+            (Ok(i), Some(e)) => Some(std::mem::replace(&mut Arc::make_mut(e).values[i], value)),
             (Ok(i) | Err(i), _) => {
                 let (mut names, mut values) = self.take();
                 names.insert(i, keys.intern(key));
@@ -182,6 +189,6 @@ mod tests {
         for i in 0..10_000 {
             Properties::from_map(PropertyMap::from([(format!("k{}", i % 200), Value::from(i))]), &mut keys);
         }
-        assert!(keys.lists.len() <= 65, "{}", keys.lists.len());
+        assert!(keys.0.lists.len() <= 65, "{}", keys.0.lists.len());
     }
 }

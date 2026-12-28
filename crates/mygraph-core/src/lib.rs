@@ -3,7 +3,9 @@
 //!
 //! This crate has no knowledge of Cypher, storage formats or networking.
 
+mod adjacency;
 pub mod catalog;
+pub mod cow_map;
 pub mod error;
 pub mod graph;
 pub mod path_cache;
@@ -13,6 +15,7 @@ pub mod strategy;
 pub mod transaction;
 pub mod value;
 
+pub use adjacency::{Adjacents, AdjacentsIter};
 pub use catalog::{Catalog, GraphDatabase, IdAllocator, Op, Schema, DEFAULT_DATABASE, DEFAULT_SCHEMA};
 pub use error::{MyGraphError, Result};
 pub use graph::{

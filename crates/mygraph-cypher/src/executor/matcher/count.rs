@@ -224,12 +224,12 @@ impl Matcher<'_, '_> {
             Ok::<_, MyGraphError>(())
         };
         if step.direction != Direction::Incoming {
-            node.outgoing().iter().try_for_each(&mut follow)?;
+            node.outgoing().try_for_each(&mut follow)?;
         }
         if step.direction != Direction::Outgoing {
             // a self-loop is already among the outgoing relationships
             let both = step.direction == Direction::Both;
-            node.incoming().iter().filter(|a| !both || a.other() != cur).try_for_each(&mut follow)?;
+            node.incoming().try_for_each(|a| if both && a.other() == cur { Ok(()) } else { follow(a) })?;
         }
         if *remembered < MAX_REMEMBERED {
             *remembered += 1;
