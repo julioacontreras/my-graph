@@ -1,6 +1,6 @@
 //! MATCH execution: a small rule-based planner plus a backtracking matcher.
 //!
-//! Planning (once per MATCH clause):
+//! Planning (once per MATCH clause, or per group of them that `joinable` finds):
 //! - `WHERE` is split into its `AND`-ed conjuncts. Each conjunct runs as soon
 //!   as every variable it uses is bound, so failing branches are pruned early
 //!   instead of after the whole pattern (and any cross product) is enumerated.
@@ -15,7 +15,7 @@
 //! relationship uniqueness; shortest paths use a breadth-first search.
 //!
 //! Matching uses the same rules as before (relationship uniqueness across the
-//! whole MATCH, node and relationship checks on every step), so the plan only
+//! whole MATCH clause, node and relationship checks on every step), so the plan only
 //! changes how fast results are found, not which results are found.
 
 use std::collections::{BTreeMap, HashSet};
@@ -57,6 +57,13 @@ impl Tasks {
         }
     }
 }
+
+/// The relationships used by the pattern so far, for each of the MATCH clauses
+/// that are searched together: only within one clause they must be different.
+type Used = [Vec<RelId>];
+
+/// The patterns and the condition of one MATCH clause.
+pub(crate) type Match<'q> = (&'q [PathPattern], Option<&'q Expr>);
 
 /// Where the matcher sends the rows it finds. The row is the matcher's working
 /// copy: it may hold hidden variables, and it changes after the call.
@@ -181,6 +188,8 @@ struct Planned {
     /// For a named path: the written pattern, used to assemble the path once
     /// all of its elements are bound.
     written: Option<PathPattern>,
+    /// The MATCH clause it comes from: an index into [`Used`].
+    clause: usize,
 }
 
 /// Gives every unnamed node and relationship of `p` a hidden variable, so a
@@ -238,7 +247,7 @@ pub(crate) struct Matcher<'e, 'g> {
     plan: Arc<Plan>,
 }
 
-/// How to run one MATCH clause. Independent of the thread that runs it.
+/// How to run one MATCH clause, or several in a row. Independent of the thread that runs it.
 struct Plan {
     pats: Vec<Planned>,
     /// Conjuncts needing no pattern variable: checked once per input row.
@@ -246,6 +255,8 @@ struct Plan {
     /// Conjuncts checked when their last variable becomes bound.
     conj: Vec<Conjunct>,
     hints: Vec<Hint>,
+    /// How many MATCH clauses it runs.
+    clauses: usize,
     /// See [`Matcher::reach_only`].
     reach_only: bool,
 }
@@ -448,20 +459,32 @@ fn suffix(p: &PathPattern, from: usize) -> PathPattern {
 
 /// Whether any inline property map uses a variable bound by this MATCH. Such
 /// patterns keep their written order, so the variable is bound before use.
-fn inline_props_depend_on(patterns: &[PathPattern], local: &HashSet<Name>) -> bool {
-    patterns.iter().flat_map(PathPattern::properties).any(|e| expr_vars(e).iter().any(|v| local.contains(v)))
+pub(crate) fn inline_props_depend_on<'p>(
+    patterns: impl IntoIterator<Item = &'p PathPattern>,
+    local: &HashSet<Name>,
+) -> bool {
+    patterns.into_iter().flat_map(PathPattern::properties).any(|e| expr_vars(e).iter().any(|v| local.contains(v)))
 }
 
 impl<'e, 'g> Matcher<'e, 'g> {
     /// Plans a MATCH. `sample` is a representative input row: it tells which
     /// variables are already bound and gives values to estimate selectivity.
     pub fn new(env: &'e Env<'g>, patterns: &[PathPattern], filter: Option<&Expr>, sample: &Row) -> Self {
-        let local: HashSet<Name> =
-            patterns.iter().flat_map(|p| p.variables()).filter(|v| !sample.contains(v)).cloned().collect();
+        Self::join(env, &[(patterns, filter)], sample)
+    }
+
+    /// Plans MATCH clauses that follow each other as a single search. The
+    /// caller makes sure that it finds the same rows (see `joinable`).
+    pub fn join(env: &'e Env<'g>, matches: &[Match<'_>], sample: &Row) -> Self {
+        let local: HashSet<Name> = (matches.iter().flat_map(|(patterns, _)| *patterns))
+            .flat_map(|p| p.variables())
+            .filter(|v| !sample.contains(v))
+            .cloned()
+            .collect();
 
         let mut conjuncts = Vec::new();
-        if let Some(f) = filter {
-            split_and(f, &mut conjuncts);
+        for filter in matches.iter().filter_map(|(_, f)| *f) {
+            split_and(filter, &mut conjuncts);
         }
         let mut pre = Vec::new();
         let mut conj = Vec::new();
@@ -484,19 +507,19 @@ impl<'e, 'g> Matcher<'e, 'g> {
         }
 
         let mut counter = 0;
-        let patterns: Vec<PathPattern> = patterns
-            .iter()
-            .cloned()
-            .map(|mut p| {
+        let patterns: Vec<(usize, PathPattern)> = (matches.iter().enumerate())
+            .flat_map(|(clause, (patterns, _))| patterns.iter().map(move |p| (clause, p.clone())))
+            .map(|(clause, mut p)| {
                 if p.name.is_some() || p.shortest.is_some() {
                     name_elements(&mut p, &mut counter);
                 }
-                p
+                (clause, p)
             })
             .collect();
-        let mut m = Matcher { env, plan: Arc::new(Plan { pats: Vec::new(), pre, conj, hints, reach_only: false }) };
-        let pats = if inline_props_depend_on(&patterns, &local) {
-            patterns.into_iter().map(|p| m.written_order(p)).collect()
+        let plan = Plan { pats: Vec::new(), pre, conj, hints, clauses: matches.len(), reach_only: false };
+        let mut m = Matcher { env, plan: Arc::new(plan) };
+        let pats = if inline_props_depend_on(patterns.iter().map(|(_, p)| p), &local) {
+            patterns.into_iter().map(|(clause, p)| m.written_order(clause, p)).collect()
         } else {
             m.plan(patterns, sample, &mut counter)
         };
@@ -514,9 +537,9 @@ impl<'e, 'g> Matcher<'e, 'g> {
     }
 
     /// A path planned in written order (anchored on its first node).
-    fn written_order(&self, p: PathPattern) -> Planned {
+    fn written_order(&self, clause: usize, p: PathPattern) -> Planned {
         let written = p.name.is_some().then(|| p.clone());
-        Planned { pat: p, reversed: false, written }
+        Planned { pat: p, reversed: false, written, clause }
     }
 
     /// Estimated number of start candidates for node pattern `np`, given the
@@ -654,64 +677,76 @@ impl<'e, 'g> Matcher<'e, 'g> {
         }
     }
 
-    fn plan(&self, patterns: Vec<PathPattern>, sample: &Row, counter: &mut usize) -> Vec<Planned> {
+    fn plan(&self, patterns: Vec<(usize, PathPattern)>, sample: &Row, counter: &mut usize) -> Vec<Planned> {
         let mut bound: HashSet<Name> =
-            patterns.iter().flat_map(|p| p.variables()).filter(|v| sample.contains(v)).cloned().collect();
+            patterns.iter().flat_map(|(_, p)| p.variables()).filter(|v| sample.contains(v)).cloned().collect();
         // variables of earlier clauses that lookups use
         bound.extend(self.plan.hints.iter().flat_map(|h| &h.deps).filter(|d| sample.contains(d)).cloned());
         // shortest paths need their end nodes bound: they run after everything else
-        let (shortest, mut remaining): (Vec<PathPattern>, Vec<PathPattern>) =
-            patterns.into_iter().partition(|p| p.shortest.is_some());
+        let (shortest, mut remaining): (Vec<_>, Vec<_>) = patterns.into_iter().partition(|(_, p)| p.shortest.is_some());
         let mut out = Vec::new();
         while !remaining.is_empty() {
-            // (cost, pattern index, node position); ties keep the written order
-            let mut best = (usize::MAX, 0, 0);
-            for (pi, p) in remaining.iter().enumerate() {
+            // (cost, pattern index, node position). In a tie, a path between
+            // two bound nodes goes first: it only discards or repeats what is
+            // bound, while another could multiply it. Then, the written order.
+            let mut best = ((usize::MAX, true), 0, 0);
+            for (pi, (_, p)) in remaining.iter().enumerate() {
                 let len = p.steps.len();
+                let is_bound = |np: &NodePattern| np.variable.as_ref().is_some_and(|v| bound.contains(v));
+                let open = !(is_bound(&p.start) && is_bound(node_at(p, len)));
                 for i in 0..=len {
                     if p.name.is_some() && i != 0 && i != len {
                         continue; // named paths are never split
                     }
                     let rel = Self::first_rel_from(p, i).map_or(usize::MAX, |r| self.rel_cost(r, &bound));
                     let c = self.cost(node_at(p, i), &bound, sample).min(rel);
-                    if c < best.0 {
-                        best = (c, pi, i);
+                    if (c, open) < best.0 {
+                        best = ((c, open), pi, i);
                     }
                 }
             }
             let (_, pi, i) = best;
-            let mut p = remaining.remove(pi);
+            let (clause, mut p) = remaining.remove(pi);
             for v in p.variables() {
                 bound.insert(v.clone());
             }
             let len = p.steps.len();
             if i == 0 {
-                out.push(self.written_order(p));
+                out.push(self.written_order(clause, p));
             } else if i == len {
                 let mut rev = reversed_prefix(&p, i);
                 rev.name = p.name.clone();
                 let written = p.name.is_some().then_some(p);
-                out.push(Planned { pat: rev, reversed: true, written });
+                out.push(Planned { pat: rev, reversed: true, written, clause });
             } else {
                 let anchor = &mut p.steps[i - 1].1;
                 if anchor.variable.is_none() {
                     anchor.variable = Some(Name::hidden(*counter));
                     *counter += 1;
                 }
-                out.push(Planned { pat: reversed_prefix(&p, i), reversed: true, written: None });
-                out.push(Planned { pat: suffix(&p, i), reversed: false, written: None });
+                out.push(Planned { pat: reversed_prefix(&p, i), reversed: true, written: None, clause });
+                out.push(Planned { pat: suffix(&p, i), reversed: false, written: None, clause });
             }
         }
-        out.extend(shortest.into_iter().map(|p| self.written_order(p)));
+        out.extend(shortest.into_iter().map(|(clause, p)| self.written_order(clause, p)));
         out
     }
 
     /// Sends the matches for one input row to `out`, until it is full.
     pub fn run(&self, row: &Row, out: &mut dyn Sink) -> Result<()> {
         if self.admits(row)? {
-            self.match_patterns(0, &mut row.clone(), &mut Vec::new(), out)?;
+            let mut row = row.clone();
+            if self.plan.clauses == 1 {
+                self.match_patterns(0, &mut row, &mut [Vec::new()], out)?; // the usual case, without allocating
+            } else {
+                self.match_patterns(0, &mut row, &mut self.none_used(), out)?;
+            }
         }
         Ok(())
+    }
+
+    fn none_used(&self) -> Vec<Vec<RelId>> {
+        vec![Vec::new(); self.plan.clauses]
     }
 
     /// Like [`Matcher::run`], but splits the search between threads once it
@@ -746,7 +781,7 @@ impl<'e, 'g> Matcher<'e, 'g> {
                 let (rp, np) = &first.steps[0];
                 let Some(st) = StepCtx::new(self.env, rp, np, &row)? else { return Ok(Vec::new()) };
                 if let Some(len) = rp.length {
-                    self.reach_var(0, 0, &st, len, start, &mut row, &mut Vec::new(), &[], out)?;
+                    self.reach_var(0, 0, &st, len, start, &mut row, &mut self.none_used(), &[], out)?;
                     if len.max == Some(0) {
                         return Ok(Vec::new());
                     }
@@ -831,7 +866,7 @@ impl<'e, 'g> Matcher<'e, 'g> {
         row: &mut Row,
         out: &mut dyn Sink,
     ) -> Result<()> {
-        let mut used = Vec::new();
+        let mut used = self.none_used();
         match tasks {
             Tasks::Starts(ids) => self.match_from(0, check, &ids[range], implies, row, &mut used, out),
             Tasks::Edges(edges) => {
@@ -891,7 +926,7 @@ impl<'e, 'g> Matcher<'e, 'g> {
     // The functions below extend `row` while they search and leave it as they
     // found it (except after an error, which ends the query).
 
-    fn match_patterns(&self, pi: usize, row: &mut Row, used: &mut Vec<RelId>, out: &mut dyn Sink) -> Result<()> {
+    fn match_patterns(&self, pi: usize, row: &mut Row, used: &mut Used, out: &mut dyn Sink) -> Result<()> {
         if pi == self.plan.pats.len() {
             return out.push(row);
         }
@@ -916,7 +951,7 @@ impl<'e, 'g> Matcher<'e, 'g> {
         ids: &[NodeId],
         implies: Option<usize>,
         row: &mut Row,
-        used: &mut Vec<RelId>,
+        used: &mut Used,
         out: &mut dyn Sink,
     ) -> Result<()> {
         let start = &self.plan.pats[pi].pat.start;
@@ -1105,11 +1140,11 @@ impl<'e, 'g> Matcher<'e, 'g> {
         step: usize,
         cur: NodeId,
         row: &mut Row,
-        used: &mut Vec<RelId>,
+        used: &mut Used,
         out: &mut dyn Sink,
     ) -> Result<()> {
         let planned = &self.plan.pats[pi];
-        let p = &planned.pat;
+        let (p, clause) = (&planned.pat, planned.clause);
         let bound = row.len();
         if step == p.steps.len() {
             if let Some(written) = &planned.written {
@@ -1130,10 +1165,10 @@ impl<'e, 'g> Matcher<'e, 'g> {
                 return self.reach_nodes(&st, len, cur, row, out);
             }
             self.reach_var(pi, step, &st, len, cur, row, used, &[], out)?;
-            let first = if len.max == Some(0) { Vec::new() } else { st.edges(self.env.graph, cur, used) };
+            let first = if len.max == Some(0) { Vec::new() } else { st.edges(self.env.graph, cur, &used[clause]) };
             return self.expand_var(pi, step, &st, len, first, row, used, out);
         }
-        let edges = st.edges(self.env.graph, cur, used);
+        let edges = st.edges(self.env.graph, cur, &used[clause]);
         self.expand_edges(pi, step, &st, &edges, row, used, out)
     }
 
@@ -1146,10 +1181,11 @@ impl<'e, 'g> Matcher<'e, 'g> {
         st: &StepCtx<'_>,
         edges: &[(RelId, NodeId)],
         row: &mut Row,
-        used: &mut Vec<RelId>,
+        used: &mut Used,
         out: &mut dyn Sink,
     ) -> Result<()> {
         let bound = row.len();
+        let clause = self.plan.pats[pi].clause;
         for &(rid, other) in edges {
             if out.full() {
                 break;
@@ -1167,9 +1203,9 @@ impl<'e, 'g> Matcher<'e, 'g> {
             if self.bind(row, &st.rel.variable, Val::Rel(rid))?
                 && self.bind(row, &st.node.variable, Val::Node(other))?
             {
-                used.push(rid);
+                used[clause].push(rid);
                 self.expand(pi, step + 1, other, row, used, out)?;
-                used.pop();
+                used[clause].pop();
             }
             row.truncate(bound);
         }
@@ -1188,9 +1224,10 @@ impl<'e, 'g> Matcher<'e, 'g> {
         len: VarLength,
         first: Vec<(RelId, NodeId)>,
         row: &mut Row,
-        used: &mut Vec<RelId>,
+        used: &mut Used,
         out: &mut dyn Sink,
     ) -> Result<()> {
+        let clause = self.plan.pats[pi].clause;
         // relationships taken so far, in traversal order
         let mut trail = Vec::new();
         // relationships to follow from the node at each depth of the current path
@@ -1201,20 +1238,20 @@ impl<'e, 'g> Matcher<'e, 'g> {
             }
             if let Some((rid, other)) = edges.next() {
                 self.env.meter.work(1)?;
-                used.push(rid);
+                used[clause].push(rid);
                 trail.push(rid);
                 self.reach_var(pi, step, st, len, other, row, used, &trail, out)?;
                 if len.max.is_none_or(|m| trail.len() < m as usize) {
-                    pending.push(st.edges(self.env.graph, other, used).into_iter());
+                    pending.push(st.edges(self.env.graph, other, &used[clause]).into_iter());
                 } else {
                     trail.pop();
-                    used.pop();
+                    used[clause].pop();
                 }
             } else {
                 pending.pop();
                 // the first entry leaves the start node, which no relationship led to
                 if trail.pop().is_some() {
-                    used.pop();
+                    used[clause].pop();
                 }
             }
         }
@@ -1237,7 +1274,7 @@ impl<'e, 'g> Matcher<'e, 'g> {
         let any = VarLength { min: 0, max: len.max };
         // whether `out` needs no more
         let mut take = |n: NodeId| {
-            self.reach_var(0, 0, st, any, n, row, &mut Vec::new(), &[], out)?;
+            self.reach_var(0, 0, st, any, n, row, &mut [Vec::new()], &[], out)?;
             Ok::<_, MyGraphError>(out.full())
         };
         // The shortest way to any other node repeats no relationship, but going
@@ -1310,7 +1347,7 @@ impl<'e, 'g> Matcher<'e, 'g> {
         len: VarLength,
         cur: NodeId,
         row: &mut Row,
-        used: &mut Vec<RelId>,
+        used: &mut Used,
         trail: &[RelId],
         out: &mut dyn Sink,
     ) -> Result<()> {
@@ -1377,11 +1414,11 @@ impl<'e, 'g> Matcher<'e, 'g> {
         pi: usize,
         kind: Shortest,
         row: &mut Row,
-        used: &mut Vec<RelId>,
+        used: &mut Used,
         out: &mut dyn Sink,
     ) -> Result<()> {
         let g = self.env.graph;
-        let p = &self.plan.pats[pi].pat;
+        let (p, clause) = (&self.plan.pats[pi].pat, self.plan.pats[pi].clause);
         let (rp, end) = &p.steps[0];
         let len = rp.length.unwrap_or(VarLength { min: 1, max: Some(1) });
         let start_check = NodeCheck::new(self.env, &p.start, row)?;
@@ -1411,7 +1448,8 @@ impl<'e, 'g> Matcher<'e, 'g> {
                     continue;
                 }
                 let with_end = row.len();
-                for (nodes, rels) in st.paths_between(g, s, e, len, kind == Shortest::All, p.weight.as_deref(), used)? {
+                let (all, weight) = (kind == Shortest::All, p.weight.as_deref());
+                for (nodes, rels) in st.paths_between(g, s, e, len, all, weight, &used[clause])? {
                     row.truncate(with_end);
                     let list = Val::list(rels.iter().map(|r| Val::Rel(*r)).collect());
                     if st.bound_rel.as_ref().is_some_and(|b| *b != list) {
@@ -1422,9 +1460,10 @@ impl<'e, 'g> Matcher<'e, 'g> {
                     {
                         continue;
                     }
-                    used.extend(&rels);
+                    let before = used[clause].len();
+                    used[clause].extend(&rels);
                     self.match_patterns(pi + 1, row, used, out)?;
-                    used.truncate(used.len() - rels.len());
+                    used[clause].truncate(before);
                 }
             }
         }

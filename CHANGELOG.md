@@ -15,6 +15,14 @@
   writer and next to open transactions. `tree_volume` reports the bytes per node
   or relationship and, on Linux, the peak memory.
 
+### Changed
+
+- `MATCH` clauses that follow each other are searched together when the result
+  is the same, instead of storing the rows of each one for the next. They use
+  far less memory, a `LIMIT` stops all of them, and the search starts from the
+  most selective node of any. In a tie, paths between nodes already found are
+  followed first. The order of rows without `ORDER BY` can differ.
+
 ## 0.6.0
 
 The engine adapts to the size of the graph, and large scans, traversals and

@@ -20,7 +20,7 @@ use mygraph_core::{Graph, MyGraphError, NodeId, PropertyMap, Result, Tier, Tunin
 use crate::ast::*;
 use crate::limits::{Budget, Limits, Meter};
 use eval::{arithmetic, group_key, order_cmp, push_key, type_err, Env, GroupKey, RegexCache, Row, Val};
-use matcher::{Matcher, Rows, Sink};
+use matcher::{Match, Matcher, Rows, Sink};
 
 /// Counters describing what a query changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -204,45 +204,38 @@ impl Executor<'_> {
         while let Some((i, clause)) = clauses.next() {
             self.meter.next_clause();
             rows = match clause {
-                Clause::Match { optional, patterns, filter } if aggregated(q.clauses.get(i + 1)).is_some() => {
-                    // group the matches as they are found, without storing them
+                Clause::Match { optional, .. } => {
+                    let joined = rows.first().map_or(1, |row| joinable(&q.clauses[i..], row));
+                    clauses.by_ref().take(joined - 1).for_each(drop);
+                    let matches: Vec<Match<'_>> = q.clauses[i..i + joined].iter().filter_map(as_match).collect();
+                    let next = q.clauses.get(i + joined);
                     let g = target.graph();
-                    let (_, next) = clauses.next().expect("checked by aggregated");
-                    let p = aggregated(Some(next)).expect("checked above");
-                    let env = self.env(g);
-                    let mut groups = Groups::new(&env, Arc::new(Projected::new(self.names, p, None)?));
-                    self.match_into(
-                        g,
-                        rows,
-                        *optional,
-                        patterns,
-                        filter.as_ref(),
-                        Some(p),
-                        Output::Groups(&mut groups),
-                    )?;
-                    let projected = self.finish_projection(g, groups.finish()?, p)?;
-                    match next {
-                        Clause::With { filter: Some(f), .. } => filter_rows(&self.env(g), projected, f)?,
-                        Clause::Return(_) => {
-                            let columns: Vec<Name> = p.items.iter().map(|i| i.name.clone()).collect();
-                            out.rows = materialize(&self.env(g), &columns, &projected)?;
-                            out.columns = texts(&columns);
-                            Vec::new()
+                    if let Some(p) = aggregated(next) {
+                        // group the matches as they are found, without storing them
+                        clauses.next();
+                        let env = self.env(g);
+                        let mut groups = Groups::new(&env, Arc::new(Projected::new(self.names, p, None)?));
+                        self.match_into(g, rows, *optional, &matches, Some(p), Output::Groups(&mut groups))?;
+                        let projected = self.finish_projection(g, groups.finish()?, p)?;
+                        match next {
+                            Some(Clause::With { filter: Some(f), .. }) => filter_rows(&self.env(g), projected, f)?,
+                            Some(Clause::Return(_)) => {
+                                let columns: Vec<Name> = p.items.iter().map(|i| i.name.clone()).collect();
+                                out.rows = materialize(&self.env(g), &columns, &projected)?;
+                                out.columns = texts(&columns);
+                                Vec::new()
+                            }
+                            _ => projected,
                         }
-                        _ => projected,
+                    } else {
+                        let next = match next {
+                            Some(Clause::Return(p) | Clause::With { projection: p, .. }) => Some(p),
+                            _ => None,
+                        };
+                        let mut found = Rows { rows: Vec::new(), max: self.rows_needed(g, next), meter: self.meter };
+                        self.match_into(g, rows, *optional, &matches, next, Output::Rows(&mut found))?;
+                        found.rows
                     }
-                }
-                Clause::Match { optional, patterns, filter } => {
-                    let next = match q.clauses.get(i + 1) {
-                        Some(Clause::Return(p) | Clause::With { projection: p, .. }) => Some(p),
-                        _ => None,
-                    };
-                    let g = target.graph();
-                    let mut found =
-                        matcher::Rows { rows: Vec::new(), max: self.rows_needed(g, next), meter: self.meter };
-                    let out = Output::Rows(&mut found);
-                    self.match_into(g, rows, *optional, patterns, filter.as_ref(), next, out)?;
-                    found.rows
                 }
                 Clause::Create { patterns } => {
                     let ctx = target.writer()?;
@@ -360,31 +353,32 @@ impl Executor<'_> {
         limit.saturating_add(skip).max(1)
     }
 
-    /// Sends the matches of every input row to `out`. `next` is the projection
-    /// that receives them, if any.
-    #[allow(clippy::too_many_arguments)]
+    /// Sends the matches of every input row to `out`: the rows that `matches`,
+    /// clauses that can be searched together, give one after another. `next` is
+    /// the projection that receives them, if any.
     fn match_into(
         &self,
         graph: &Graph,
         rows: Vec<Row>,
         optional: bool,
-        patterns: &[PathPattern],
-        filter: Option<&Expr>,
+        matches: &[Match<'_>],
         next: Option<&Projection>,
         mut out: Output<'_, '_, '_>,
     ) -> Result<()> {
         let Some(sample) = rows.first() else { return Ok(()) };
         let env = self.env(graph);
-        let mut matcher = matcher::Matcher::new(&env, patterns, filter, sample);
-        if matcher::only_reachability(patterns, filter, next, sample) {
-            matcher = matcher.reach_only();
+        let mut matcher = Matcher::join(&env, matches, sample);
+        if let [(patterns, filter)] = matches {
+            if matcher::only_reachability(patterns, *filter, next, sample) {
+                matcher = matcher.reach_only();
+            }
         }
         for mut row in rows {
             if out.sink().full() {
                 break;
             }
             if out.matches(&matcher, &row, self.adaptive)? == 0 && optional {
-                for v in patterns.iter().flat_map(|p| p.variables()) {
+                for v in matches.iter().flat_map(|(patterns, _)| *patterns).flat_map(|p| p.variables()) {
                     if !row.contains(v) {
                         row.insert(v, Val::Null);
                     }
@@ -851,6 +845,90 @@ fn materialize(env: &Env<'_>, columns: &[Name], rows: &[Row]) -> Result<Vec<Vec<
 fn aggregated(clause: Option<&Clause>) -> Option<&Projection> {
     let (Clause::Return(p) | Clause::With { projection: p, .. }) = clause? else { return None };
     (!p.star && p.items.iter().any(|i| i.expr.contains_aggregate())).then_some(p)
+}
+
+fn as_match(clause: &Clause) -> Option<Match<'_>> {
+    match clause {
+        Clause::Match { patterns, filter, .. } => Some((patterns, filter.as_ref())),
+        _ => None,
+    }
+}
+
+/// How many of `clauses`, the first of which is a MATCH, can be searched
+/// together: always 1 or more. Together, the rows of one MATCH are not stored
+/// to run the next, a `LIMIT` stops all of them, and the search can start from
+/// the most selective node of any. `row` is an input row.
+///
+/// They are only joined when the rows found are the same:
+/// - `OPTIONAL MATCH` keeps rows that others discard.
+/// - Variable-length and shortest paths have strategies of their own.
+/// - Inline properties that use a variable of the group would force the search
+///   to follow the written order.
+/// - A condition that can fail must not run for rows that an earlier MATCH
+///   discards.
+/// - The search recurses for each element of the patterns.
+fn joinable(clauses: &[Clause], row: &Row) -> usize {
+    let mut local: HashSet<Name> = HashSet::new();
+    let mut path_names: HashSet<Name> = HashSet::new();
+    let mut depth = 0;
+    for (n, clause) in clauses.iter().enumerate() {
+        let Clause::Match { optional: false, patterns, filter } = clause else { return n.max(1) };
+        let vars = || patterns.iter().flat_map(|p| p.variables());
+        let names = || patterns.iter().filter_map(|p| p.name.as_ref());
+        let plain = patterns.iter().all(|p| p.shortest.is_none() && p.steps.iter().all(|(r, _)| r.length.is_none()));
+        // a path name is bound once, by the first clause that has it
+        let clash = vars().any(|v| path_names.contains(v)) || names().any(|v| local.contains(v));
+        local.extend(vars().filter(|v| !row.contains(v)).cloned());
+        path_names.extend(names().cloned());
+        depth += crate::semantic::search_depth(patterns, filter.as_ref());
+        if !plain
+            || clash
+            || depth > crate::semantic::MAX_PATTERN_ELEMENTS
+            || matcher::inline_props_depend_on(patterns, &local)
+            || !patterns.iter().flat_map(PathPattern::properties).all(is_plain_value)
+            || !filter.as_ref().is_none_or(is_plain_condition)
+        {
+            return n.max(1);
+        }
+    }
+    clauses.len()
+}
+
+/// Whether `e` is a condition made of comparisons, which give null instead of
+/// failing when the types do not fit.
+fn is_plain_condition(e: &Expr) -> bool {
+    use BinaryOp::*;
+    match e {
+        Expr::Literal(Value::Boolean(_)) => true,
+        Expr::Unary(UnaryOp::Not, x) => is_plain_condition(x),
+        Expr::Binary(And | Or | Xor, a, b) => is_plain_condition(a) && is_plain_condition(b),
+        Expr::Binary(Eq | Neq | Lt | Le | Gt | Ge | StartsWith | EndsWith | Contains, a, b) => {
+            is_plain_value(a) && is_plain_value(b)
+        }
+        Expr::Binary(In, a, b) => {
+            is_plain_value(a) && matches!(**b, Expr::List(_) | Expr::Parameter(_)) && is_plain_value(b)
+        }
+        Expr::IsNull { expr, .. } => is_plain_value(expr),
+        Expr::HasLabels(x, _) => matches!(**x, Expr::Variable(_)),
+        Expr::Pattern(p) => p.properties().all(is_plain_value),
+        _ => false,
+    }
+}
+
+/// Whether `e` only reads values. It can still fail if a variable has the wrong
+/// type for the whole query, as `x.name` when `x` is a number.
+fn is_plain_value(e: &Expr) -> bool {
+    match e {
+        Expr::Literal(_) | Expr::Parameter(_) | Expr::Variable(_) => true,
+        Expr::Property(x, _) => is_plain_value(x),
+        Expr::Index(a, b) => is_plain_value(a) && is_plain_value(b),
+        Expr::List(items) => items.iter().all(is_plain_value),
+        Expr::Map(entries) => entries.iter().all(|(_, x)| is_plain_value(x)),
+        Expr::FunctionCall { name, args, .. } => {
+            name.eq_ignore_ascii_case("id") && matches!(args[..], [Expr::Variable(_)])
+        }
+        _ => false,
+    }
 }
 
 /// Where the matches of a MATCH clause go.
