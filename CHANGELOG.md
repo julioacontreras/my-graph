@@ -2,36 +2,55 @@
 
 ## Unreleased
 
-Upgrade notes: the server now limits the rows that each clause of a query keeps
-in memory, by default to those that fit in half of it (about 2 million in 4 GiB).
-A larger query fails with `LimitExceeded` instead of risking the whole server.
-Raise the limit with `--query-max-rows N` or remove it with `--query-max-rows 0`.
-The embedded library has no limit by default.
+A single query can no longer take the whole server down, and queries with
+several `MATCH` clauses need far less memory. All nine queries of LSQB, the
+subgraph benchmark of LDBC, now give the right result:
+
+| LSQB | Elements | Memory limit | Correct |
+|---|---|---|---|
+| SF0.1, version 0.6.0 | 2.5M | 4 GB | 6 of 9: two syntax errors, one out of memory |
+| SF0.1 | 2.5M | 4 GB | 9 of 9 |
+| SF0.3 | 7.4M | 4 GB | 9 of 9 |
+| SF1 | 26M | 8 GB | 7 of 9: queries 1 and 3 take over 120 s |
+
+Upgrade notes:
+
+- The server now limits the rows that each clause of a query keeps in memory, by
+  default to those that fit in half of it (about 2 million in 4 GiB). A larger
+  query fails with `LimitExceeded` instead of risking the whole server. Raise
+  the limit with `--query-max-rows N` or remove it with `--query-max-rows 0`.
+  The embedded library has no limit by default.
+- The limit counts rows, not bytes: very long lists, or several large queries at
+  once, can still exhaust the memory.
+- The order of rows without `ORDER BY` can differ in queries with several
+  `MATCH` clauses.
+- `(a) - -(b)` is now the pattern `(a)--(b)`, as in other Cypher databases, and
+  no longer a double minus.
 
 ### Added
 
-- Patterns as conditions in `WHERE`: `WHERE NOT (a)-[:KNOWS]->(b)`. As in other
-  Cypher databases, `(a) - -(b)` is now the pattern `(a)--(b)` and no longer a
-  double minus.
-- Limits per query: `Config::query_timeout` and
-  `Config::query_max_rows`, or `--query-timeout SECONDS` and
-  `--query-max-rows N` in the server. A statement beyond a limit is undone and
-  fails with the new error `LimitExceeded` (`LimitError` in the Python client).
-- `bench_mixed --contention`: read latency of 1, 8 and 32 threads next to a
-  writer and next to open transactions. `tree_volume` reports the bytes per node
-  or relationship and, on Linux, the peak memory.
+- Patterns as conditions in `WHERE`: `WHERE NOT (a)-[:KNOWS]->(b)`. They can
+  only use variables that already exist.
+- Limits per query: `Config::query_timeout` and `Config::query_max_rows`, or
+  `--query-timeout SECONDS` and `--query-max-rows N` in the server. A statement
+  beyond a limit is undone and fails with the new error `LimitExceeded`
+  (`LimitError` in the Python client); the connection can still be used.
+- Benchmarks: `python/bench/lsqb.py` runs LSQB and checks the results.
+  `bench_mixed --contention` measures the read latency of 1, 8 and 32 threads
+  next to a writer and next to open transactions. `tree_volume` reports the
+  bytes per node or relationship and, on Linux, the peak memory.
 
 ### Changed
 
 - `MATCH` clauses that follow each other are searched together when the result
-  is the same, instead of storing the rows of each one for the next. They use
-  far less memory, a `LIMIT` stops all of them, and the search starts from the
-  most selective node of any. In a tie, paths between nodes already found are
-  followed first. The order of rows without `ORDER BY` can differ.
+  is the same, instead of storing the rows of each one for the next. A `LIMIT`
+  stops all of them, and the search starts from the most selective node of any.
+  In a tie, paths between nodes already found are followed first.
 - `OPTIONAL MATCH`, and any other `MATCH` clauses that cannot be searched
   together, no longer store their rows for the clause after them when there are
-  many: each row goes through all of them as it is found, in several threads if
-  the search is long. A `LIMIT` stops them all.
+  more than a few hundred: each row goes through all of them as it is found, in
+  several threads if the search is long. A `LIMIT` stops them all. Query 7 of
+  LSQB SF0.1 goes from 633 to 110 ms.
 
 ## 0.6.0
 
