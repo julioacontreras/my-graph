@@ -65,7 +65,9 @@ impl Store {
 
         let (mut catalog, snapshot_lsn) =
             snapshot::read(&root.join("snapshot.dat"))?.unwrap_or_else(|| (Catalog::new(), 0));
-        let (wal, records) = Wal::open(&root.join("wal.log"), config.sync_on_commit)?;
+        let (wal, records) = Wal::open(&root.join("wal.log"), config.sync_on_commit, snapshot_lsn)?;
+        // A new WAL survives a power loss only once its directory entry does.
+        snapshot::sync_dir(root)?;
 
         let mut last_lsn = snapshot_lsn;
         let mut replayed = 0;
@@ -195,6 +197,116 @@ mod tests {
         let (store, cat) = Store::open(dir.path(), &cfg).unwrap();
         assert_eq!(node_count(&cat), 1);
         assert!(store.recovery_info().truncated_wal_bytes > 0);
+    }
+
+    /// A closed store with nodes 0..3 in its WAL, and the position of each record.
+    fn three_records() -> (tempfile::TempDir, PathBuf, Vec<usize>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut starts = Vec::new();
+        {
+            let (mut store, _) = Store::open(dir.path(), &StoreConfig::default()).unwrap();
+            for id in 0..3 {
+                starts.push(store.wal_size() as usize);
+                store.commit(vec![node_op(id)]).unwrap();
+            }
+        }
+        let wal = dir.path().join("wal.log");
+        (dir, wal, starts)
+    }
+
+    fn flip(path: &Path, at: usize) -> Vec<u8> {
+        let mut bytes = fs::read(path).unwrap();
+        bytes[at] ^= 0xff;
+        fs::write(path, &bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn damage_before_a_committed_record_is_corruption() {
+        // in the first and the middle record: the length, the CRC, the payload
+        for (record, offset) in [(0, 0), (0, 12), (1, 0), (1, 3), (1, 4), (1, 12), (1, 25)] {
+            let (dir, wal, starts) = three_records();
+            let damaged = flip(&wal, starts[record] + offset);
+            let r = Store::open(dir.path(), &StoreConfig::default());
+            assert!(matches!(r, Err(MyGraphError::Corruption(_))), "record {record}, byte {offset}");
+            assert_eq!(fs::read(&wal).unwrap(), damaged, "the file must be left as it is");
+        }
+    }
+
+    #[test]
+    fn damaged_last_record_is_truncated() {
+        for offset in [0, 4, 12] {
+            let (dir, wal, starts) = three_records();
+            flip(&wal, starts[2] + offset);
+            let (store, cat) = Store::open(dir.path(), &StoreConfig::default()).unwrap();
+            assert_eq!(node_count(&cat), 2);
+            assert!(store.recovery_info().truncated_wal_bytes > 0);
+        }
+    }
+
+    #[test]
+    fn zero_filled_tail_is_truncated() {
+        let (dir, wal, _) = three_records();
+        let mut bytes = fs::read(&wal).unwrap();
+        bytes.extend([0; 4096]);
+        fs::write(&wal, bytes).unwrap();
+        let (store, cat) = Store::open(dir.path(), &StoreConfig::default()).unwrap();
+        assert_eq!(node_count(&cat), 3);
+        assert_eq!(store.recovery_info().truncated_wal_bytes, 4096);
+    }
+
+    #[test]
+    fn without_sync_everything_after_the_damage_is_dropped() {
+        let (dir, wal, starts) = three_records();
+        flip(&wal, starts[1] + 12);
+        let (store, cat) = Store::open(dir.path(), &StoreConfig { sync_on_commit: false }).unwrap();
+        assert_eq!(node_count(&cat), 1);
+        assert!(store.recovery_info().truncated_wal_bytes > 0);
+    }
+
+    #[test]
+    fn damage_in_records_the_snapshot_includes_loses_nothing() {
+        let (dir, wal, starts) = three_records();
+        let old_wal = fs::read(&wal).unwrap();
+        {
+            let (mut store, cat) = Store::open(dir.path(), &StoreConfig::default()).unwrap();
+            store.checkpoint(&cat).unwrap();
+        }
+        // a crash after writing the snapshot and before emptying the WAL
+        fs::write(&wal, old_wal).unwrap();
+        flip(&wal, starts[1] + 12);
+        let (_, cat) = Store::open(dir.path(), &StoreConfig::default()).unwrap();
+        assert_eq!(node_count(&cat), 3);
+    }
+
+    #[test]
+    fn whole_record_that_cannot_be_decoded_is_not_dropped() {
+        let (dir, wal, _) = three_records();
+        let mut payload = 4u64.to_le_bytes().to_vec();
+        payload.extend(1u32.to_le_bytes());
+        payload.push(0xee); // an operation this version does not know
+        let mut bytes = fs::read(&wal).unwrap();
+        bytes.extend((payload.len() as u32).to_le_bytes());
+        bytes.extend(crc32fast::hash(&payload).to_le_bytes());
+        bytes.extend(payload);
+        fs::write(&wal, &bytes).unwrap();
+        assert!(matches!(Store::open(dir.path(), &StoreConfig::default()), Err(MyGraphError::Corruption(_))));
+        assert_eq!(fs::read(&wal).unwrap(), bytes);
+    }
+
+    #[test]
+    fn half_written_wal_header_is_completed() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = dir.path().join("wal.log");
+        fs::write(&wal, b"MYGRW").unwrap();
+        {
+            let (mut store, _) = Store::open(dir.path(), &StoreConfig::default()).unwrap();
+            store.commit(vec![node_op(0)]).unwrap();
+        }
+        assert_eq!(node_count(&Store::open(dir.path(), &StoreConfig::default()).unwrap().1), 1);
+
+        fs::write(&wal, b"other").unwrap();
+        assert!(matches!(Store::open(dir.path(), &StoreConfig::default()), Err(MyGraphError::Corruption(_))));
     }
 
     #[test]
