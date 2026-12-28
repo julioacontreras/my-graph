@@ -5,9 +5,19 @@ use mygraph_core::{MyGraphError, Result, Value};
 use crate::ast::*;
 use crate::lexer::{tokenize, Tok, Token};
 
+/// Deepest nesting of parentheses, lists, maps, function calls, `CASE`, `NOT`
+/// and signs. Each level is a round of recursion in this parser, and running
+/// out of stack aborts the whole process, so it must be an error before that.
+pub const MAX_NESTING: usize = 100;
+
+/// Tallest expression tree. Long chains such as `1 + 1 + …` do not nest, but
+/// they build a tree as tall as the chain, which later stages walk recursively.
+/// Chains of `AND`, `OR` and `XOR` are balanced, so they are not limited.
+pub const MAX_HEIGHT: usize = 1000;
+
 /// Parses a script of `;`-separated statements.
 pub fn parse(src: &str) -> Result<Vec<Statement>> {
-    let mut p = Parser { src, toks: tokenize(src)?, pos: 0 };
+    let mut p = Parser { src, toks: tokenize(src)?, pos: 0, nesting: 0, height: 0 };
     let mut stmts = Vec::new();
     loop {
         while p.eat(&Tok::Semi) {}
@@ -25,6 +35,10 @@ struct Parser<'a> {
     src: &'a str,
     toks: Vec<Token>,
     pos: usize,
+    /// Current nesting, at most [`MAX_NESTING`].
+    nesting: usize,
+    /// Height of the expression parsed last, at most [`MAX_HEIGHT`].
+    height: usize,
 }
 
 fn describe(t: &Tok) -> String {
@@ -778,45 +792,103 @@ impl Parser<'_> {
     // ---- expressions (lowest to highest precedence) ----
 
     pub(crate) fn expr(&mut self) -> Result<Expr> {
-        self.or_expr()
+        self.nested(Self::or_expr)
+    }
+
+    /// Runs `parse` one nesting level deeper. Every recursive call goes
+    /// through here.
+    fn nested(&mut self, parse: fn(&mut Self) -> Result<Expr>) -> Result<Expr> {
+        if self.nesting == MAX_NESTING {
+            return Err(self.error(format!("the expression is nested more than {MAX_NESTING} levels deep")));
+        }
+        self.nesting += 1;
+        let e = parse(self);
+        self.nesting -= 1;
+        e
+    }
+
+    /// Records the height of an expression whose tallest operand has height `operands`.
+    fn grow(&mut self, operands: usize) -> Result<()> {
+        if operands >= MAX_HEIGHT {
+            return Err(self.error(format!("the expression chains more than {MAX_HEIGHT} operations")));
+        }
+        self.height = operands + 1;
+        Ok(())
+    }
+
+    /// `left op right`, where `right` was parsed last and `left` has height `left_height`.
+    fn binary(&mut self, op: BinaryOp, left: Expr, left_height: usize, right: Expr) -> Result<Expr> {
+        self.grow(left_height.max(self.height))?;
+        Ok(Expr::Binary(op, Box::new(left), Box::new(right)))
+    }
+
+    fn unary_op(&mut self, op: UnaryOp, operand: fn(&mut Self) -> Result<Expr>) -> Result<Expr> {
+        let e = self.nested(operand)?;
+        self.grow(self.height)?;
+        Ok(Expr::Unary(op, Box::new(e)))
+    }
+
+    /// Operands joined by an associative logical operator.
+    fn logical(&mut self, op: BinaryOp, kw: &str, operand: fn(&mut Self) -> Result<Expr>) -> Result<Expr> {
+        let first = operand(self)?;
+        if !self.is_kw(kw) {
+            return Ok(first);
+        }
+        let mut operands = vec![(first, self.height)];
+        while self.eat_kw(kw) {
+            let e = operand(self)?;
+            operands.push((e, self.height));
+        }
+        self.balanced(op, operands)
+    }
+
+    /// Joins `(expression, height)` operands into a tree of logarithmic
+    /// height. The operands keep their order, so they are evaluated (and
+    /// short-circuited) as in a left-to-right chain.
+    fn balanced(&mut self, op: BinaryOp, mut operands: Vec<(Expr, usize)>) -> Result<Expr> {
+        while operands.len() > 1 {
+            let mut joined = Vec::with_capacity(operands.len().div_ceil(2));
+            let mut it = operands.into_iter();
+            while let Some((left, left_height)) = it.next() {
+                joined.push(match it.next() {
+                    Some((right, right_height)) => {
+                        self.height = right_height;
+                        (self.binary(op, left, left_height, right)?, self.height)
+                    }
+                    None => (left, left_height),
+                });
+            }
+            operands = joined;
+        }
+        let (e, height) = operands.pop().expect("at least one operand");
+        self.height = height;
+        Ok(e)
     }
 
     fn or_expr(&mut self) -> Result<Expr> {
-        let mut e = self.xor_expr()?;
-        while self.eat_kw("OR") {
-            e = Expr::Binary(BinaryOp::Or, Box::new(e), Box::new(self.xor_expr()?));
-        }
-        Ok(e)
+        self.logical(BinaryOp::Or, "OR", Self::xor_expr)
     }
 
     fn xor_expr(&mut self) -> Result<Expr> {
-        let mut e = self.and_expr()?;
-        while self.eat_kw("XOR") {
-            e = Expr::Binary(BinaryOp::Xor, Box::new(e), Box::new(self.and_expr()?));
-        }
-        Ok(e)
+        self.logical(BinaryOp::Xor, "XOR", Self::and_expr)
     }
 
     fn and_expr(&mut self) -> Result<Expr> {
-        let mut e = self.not_expr()?;
-        while self.eat_kw("AND") {
-            e = Expr::Binary(BinaryOp::And, Box::new(e), Box::new(self.not_expr()?));
-        }
-        Ok(e)
+        self.logical(BinaryOp::And, "AND", Self::not_expr)
     }
 
     fn not_expr(&mut self) -> Result<Expr> {
         if self.eat_kw("NOT") {
-            return Ok(Expr::Unary(UnaryOp::Not, Box::new(self.not_expr()?)));
+            return self.unary_op(UnaryOp::Not, Self::not_expr);
         }
         self.comparison()
     }
 
     /// Chained comparisons (`a < b < c`) expand to `a < b AND b < c`.
     fn comparison(&mut self) -> Result<Expr> {
-        let first = self.predicate()?;
-        let mut parts: Vec<Expr> = Vec::new();
-        let mut left = first.clone();
+        let mut left = self.predicate()?;
+        let mut left_height = self.height;
+        let mut parts: Vec<(Expr, usize)> = Vec::new();
         loop {
             let op = match self.peek() {
                 Tok::Eq => BinaryOp::Eq,
@@ -829,16 +901,22 @@ impl Parser<'_> {
             };
             self.advance();
             let right = self.predicate()?;
-            parts.push(Expr::Binary(op, Box::new(left), Box::new(right.clone())));
-            left = right;
+            let right_height = self.height;
+            let part = self.binary(op, left, left_height, right.clone())?;
+            parts.push((part, self.height));
+            (left, left_height) = (right, right_height);
         }
-        Ok(parts.into_iter().reduce(|a, b| Expr::Binary(BinaryOp::And, Box::new(a), Box::new(b))).unwrap_or(first))
+        if parts.is_empty() {
+            return Ok(left);
+        }
+        self.balanced(BinaryOp::And, parts)
     }
 
     /// String, list and null predicates.
     fn predicate(&mut self) -> Result<Expr> {
         let mut e = self.additive()?;
         loop {
+            let height = self.height;
             let op = if self.is_kw("STARTS") && self.is_kw_at(1, "WITH") {
                 self.advance();
                 self.advance();
@@ -856,12 +934,14 @@ impl Parser<'_> {
             } else if self.eat_kw("IS") {
                 let negated = self.eat_kw("NOT");
                 self.expect_kw("NULL")?;
+                self.grow(height)?;
                 e = Expr::IsNull { expr: Box::new(e), negated };
                 continue;
             } else {
                 return Ok(e);
             };
-            e = Expr::Binary(op, Box::new(e), Box::new(self.additive()?));
+            let right = self.additive()?;
+            e = self.binary(op, e, height, right)?;
         }
     }
 
@@ -874,7 +954,9 @@ impl Parser<'_> {
                 _ => return Ok(e),
             };
             self.advance();
-            e = Expr::Binary(op, Box::new(e), Box::new(self.multiplicative()?));
+            let height = self.height;
+            let right = self.multiplicative()?;
+            e = self.binary(op, e, height, right)?;
         }
     }
 
@@ -888,14 +970,18 @@ impl Parser<'_> {
                 _ => return Ok(e),
             };
             self.advance();
-            e = Expr::Binary(op, Box::new(e), Box::new(self.power()?));
+            let height = self.height;
+            let right = self.power()?;
+            e = self.binary(op, e, height, right)?;
         }
     }
 
     fn power(&mut self) -> Result<Expr> {
         let mut e = self.unary()?;
         while self.eat(&Tok::Caret) {
-            e = Expr::Binary(BinaryOp::Pow, Box::new(e), Box::new(self.unary()?));
+            let height = self.height;
+            let right = self.unary()?;
+            e = self.binary(BinaryOp::Pow, e, height, right)?;
         }
         Ok(e)
     }
@@ -906,12 +992,13 @@ impl Parser<'_> {
             if let Tok::Int(i) = self.peek() {
                 let i = *i;
                 self.advance();
+                self.height = 1;
                 return self.postfix(Expr::Literal(Value::Integer(-i)));
             }
-            return Ok(Expr::Unary(UnaryOp::Neg, Box::new(self.unary()?)));
+            return self.unary_op(UnaryOp::Neg, Self::unary);
         }
         if self.eat(&Tok::Plus) {
-            return Ok(Expr::Unary(UnaryOp::Pos, Box::new(self.unary()?)));
+            return self.unary_op(UnaryOp::Pos, Self::unary);
         }
         let atom = self.atom()?;
         self.postfix(atom)
@@ -919,9 +1006,11 @@ impl Parser<'_> {
 
     fn postfix(&mut self, mut e: Expr) -> Result<Expr> {
         loop {
+            let height = self.height;
             match self.peek() {
                 Tok::Dot => {
                     self.advance();
+                    self.grow(height)?;
                     e = Expr::Property(Box::new(e), self.ident("a property name")?);
                 }
                 Tok::LBracket => {
@@ -934,9 +1023,11 @@ impl Parser<'_> {
                         return Err(self.error("list slicing is not supported yet"));
                     }
                     self.expect(&Tok::RBracket, "`]`")?;
+                    self.grow(height.max(self.height))?;
                     e = Expr::Index(Box::new(e), Box::new(idx));
                 }
                 Tok::Colon => {
+                    self.grow(height)?;
                     e = Expr::HasLabels(Box::new(e), self.labels()?);
                 }
                 _ => return Ok(e),
@@ -947,6 +1038,7 @@ impl Parser<'_> {
     fn map_literal(&mut self) -> Result<Expr> {
         self.expect(&Tok::LBrace, "`{`")?;
         let mut entries = Vec::new();
+        let mut height = 0;
         if !self.eat(&Tok::RBrace) {
             loop {
                 let key = match self.peek().clone() {
@@ -958,16 +1050,37 @@ impl Parser<'_> {
                 };
                 self.expect(&Tok::Colon, "`:` after map key")?;
                 entries.push((key, self.expr()?));
+                height = height.max(self.height);
                 if self.eat(&Tok::RBrace) {
                     break;
                 }
                 self.expect(&Tok::Comma, "`,` or `}`")?;
             }
         }
+        self.grow(height)?;
         Ok(Expr::Map(entries))
     }
 
+    /// Comma-separated expressions up to `close`, for lists and arguments.
+    fn exprs_until(&mut self, close: &Tok, what: &str) -> Result<Vec<Expr>> {
+        let mut items = Vec::new();
+        let mut height = 0;
+        if !self.eat(close) {
+            loop {
+                items.push(self.expr()?);
+                height = height.max(self.height);
+                if self.eat(close) {
+                    break;
+                }
+                self.expect(&Tok::Comma, what)?;
+            }
+        }
+        self.grow(height)?;
+        Ok(items)
+    }
+
     fn atom(&mut self) -> Result<Expr> {
+        self.height = 1; // composite expressions update it
         match self.peek().clone() {
             Tok::Int(i) => {
                 self.advance();
@@ -993,17 +1106,7 @@ impl Parser<'_> {
             }
             Tok::LBracket => {
                 self.advance();
-                let mut items = Vec::new();
-                if !self.eat(&Tok::RBracket) {
-                    loop {
-                        items.push(self.expr()?);
-                        if self.eat(&Tok::RBracket) {
-                            break;
-                        }
-                        self.expect(&Tok::Comma, "`,` or `]`")?;
-                    }
-                }
-                Ok(Expr::List(items))
+                Ok(Expr::List(self.exprs_until(&Tok::RBracket, "`,` or `]`")?))
             }
             Tok::LBrace => self.map_literal(),
             Tok::QuotedIdent(s) => {
@@ -1040,16 +1143,7 @@ impl Parser<'_> {
                     return Ok(Expr::CountStar);
                 }
                 let distinct = self.eat_kw("DISTINCT");
-                let mut args = Vec::new();
-                if !self.eat(&Tok::RParen) {
-                    loop {
-                        args.push(self.expr()?);
-                        if self.eat(&Tok::RParen) {
-                            break;
-                        }
-                        self.expect(&Tok::Comma, "`,` or `)`")?;
-                    }
-                }
+                let args = self.exprs_until(&Tok::RParen, "`,` or `)`")?;
                 Ok(Expr::FunctionCall { name: s, args, distinct })
             }
             _ => Err(self.error("expected an expression")),
@@ -1057,18 +1151,25 @@ impl Parser<'_> {
     }
 
     fn case_expr(&mut self) -> Result<Expr> {
-        let operand = if self.is_kw("WHEN") { None } else { Some(Box::new(self.expr()?)) };
+        let mut height = 0;
+        let mut part = |p: &mut Self| -> Result<Expr> {
+            let e = p.expr()?;
+            height = height.max(p.height);
+            Ok(e)
+        };
+        let operand = if self.is_kw("WHEN") { None } else { Some(Box::new(part(self)?)) };
         let mut branches = Vec::new();
         while self.eat_kw("WHEN") {
-            let when = self.expr()?;
+            let when = part(self)?;
             self.expect_kw("THEN")?;
-            branches.push((when, self.expr()?));
+            branches.push((when, part(self)?));
         }
         if branches.is_empty() {
             return Err(self.error("expected `WHEN`"));
         }
-        let default = if self.eat_kw("ELSE") { Some(Box::new(self.expr()?)) } else { None };
+        let default = if self.eat_kw("ELSE") { Some(Box::new(part(self)?)) } else { None };
         self.expect_kw("END")?;
+        self.grow(height)?;
         Ok(Expr::Case { operand, branches, default })
     }
 }
@@ -1104,6 +1205,68 @@ mod tests {
         let Clause::Return(p) = &q.parts[0].clauses[0] else { panic!() };
         assert!(matches!(&p.items[0].expr, Expr::Binary(BinaryOp::And, _, _)));
         assert_eq!(p.items[0].name, "x");
+    }
+
+    fn error(src: &str) -> String {
+        parse(src).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn deep_nesting_is_a_syntax_error() {
+        let nested = |open: &str, close: &str, n: usize| format!("RETURN {}1{} AS x", open.repeat(n), close.repeat(n));
+        for (open, close) in [("(", ")"), ("[", "]"), ("{a: ", "}"), ("abs(", ")"), ("CASE WHEN true THEN ", " END")] {
+            // the expression itself is the first level
+            assert!(parse(&nested(open, close, MAX_NESTING - 1)).is_ok(), "{open}");
+            for n in [MAX_NESTING, 100_000] {
+                assert!(error(&nested(open, close, n)).contains("nested more than"), "{open} x {n}");
+            }
+        }
+        for sign in ["NOT ", "- ", "+ "] {
+            assert!(parse(&nested(sign, "", MAX_NESTING - 1)).is_ok(), "{sign}");
+            assert!(error(&nested(sign, "", 100_000)).contains("nested more than"), "{sign}");
+        }
+        // the levels are given back: many shallow expressions are fine
+        assert!(parse(&format!("RETURN [{}1] AS x", "((1)), ".repeat(5000))).is_ok());
+    }
+
+    #[test]
+    fn long_chains_are_a_syntax_error() {
+        for link in [" + 1", " * 1", " ^ 1", " IN 1", " IS NULL", ".a", "[0]"] {
+            let chain = |n: usize| format!("RETURN x{} AS x", link.repeat(n));
+            assert!(parse(&chain(MAX_HEIGHT - 1)).is_ok(), "{link}");
+            for n in [MAX_HEIGHT, 100_000] {
+                assert!(error(&chain(n)).contains("chains more than"), "{link} x {n}");
+            }
+        }
+        // chains inside nested expressions add up
+        let mut e = "1".to_string();
+        for _ in 0..20 {
+            e = format!("({e}{})", " + 1".repeat(60));
+        }
+        assert!(error(&format!("RETURN {e} AS x")).contains("chains more than"));
+    }
+
+    #[test]
+    fn logical_chains_are_balanced() {
+        fn leaves(e: &Expr, op: BinaryOp, out: &mut Vec<String>) {
+            match e {
+                Expr::Binary(o, a, b) if *o == op => {
+                    leaves(a, op, out);
+                    leaves(b, op, out);
+                }
+                Expr::Variable(v) => out.push(v.clone()),
+                other => panic!("{other:?}"),
+            }
+        }
+        for (kw, op) in [("AND", BinaryOp::And), ("OR", BinaryOp::Or), ("XOR", BinaryOp::Xor)] {
+            let names: Vec<String> = (0..50_001).map(|i| format!("v{i}")).collect();
+            let Statement::Query(q) = one(&format!("RETURN {} AS x", names.join(&format!(" {kw} ")))) else { panic!() };
+            let Clause::Return(p) = &q.parts[0].clauses[0] else { panic!() };
+            let mut found = Vec::new();
+            leaves(&p.items[0].expr, op, &mut found);
+            assert_eq!(found, names, "{kw} keeps the order of its operands");
+        }
+        assert!(parse(&format!("RETURN 1{} AS x", " < 2".repeat(50_000))).is_ok());
     }
 
     #[test]

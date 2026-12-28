@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Data loss:** a list or map nested more than 64 levels deep could be
+  stored, but not read back. After a restart, recovery dropped that write and
+  every later one, or could not open the snapshot. Storing such a value is
+  now an error, and the statement changes nothing.
+- One query could abort the whole server (or the program embedding MyGraph)
+  by overflowing the call stack. Variable-length relationships (`-[:T*]->`)
+  now follow paths of any length, and long chains of operators are evaluated
+  without recursion.
+
+### Changed
+
+- New limits, which return an error instead of overflowing the stack: 100
+  levels of nesting in an expression, 1,000 chained operators (`AND`, `OR`,
+  `XOR` and comparisons are not limited), 300 paths plus relationships in the
+  patterns of one `MATCH` or `MERGE`, and 64 levels of nested lists and maps
+  in a value.
+
 ## 0.4.0
 
 Cypher gains `MERGE`, `UNION`, constraints, `CALL` procedures and regular

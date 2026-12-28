@@ -20,4 +20,4 @@ pub use graph::{
 pub use path_cache::{CachedPaths, PathCache, PathKey, DEFAULT_PATH_CACHE_ENTRIES};
 pub use props::{KeyInterner, Properties};
 pub use transaction::{now_millis, Journal, WriteContext};
-pub use value::{format_identifier, NodeValue, PathValue, PropertyMap, RelationshipValue, Value};
+pub use value::{format_identifier, NodeValue, PathValue, PropertyMap, RelationshipValue, Value, MAX_VALUE_NESTING};

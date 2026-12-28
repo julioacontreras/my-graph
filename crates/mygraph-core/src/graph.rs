@@ -10,7 +10,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use crate::error::{MyGraphError, Result};
 use crate::path_cache::{CachedPaths, PathCache, PathKey, SharedPathCache};
 use crate::props::{KeyInterner, Properties};
-use crate::value::{NodeValue, PropertyMap, RelationshipValue, Value};
+use crate::value::{NodeValue, PropertyMap, RelationshipValue, Value, MAX_VALUE_NESTING};
 
 pub type NodeId = u64;
 pub type RelId = u64;
@@ -377,7 +377,12 @@ fn rel_not_found(id: RelId) -> MyGraphError {
 }
 
 fn check_storable(key: &str, value: &Value) -> Result<()> {
-    if value.is_storable() {
+    // checked first: the other check walks the whole value
+    if value.nests_deeper_than(MAX_VALUE_NESTING) {
+        Err(MyGraphError::Type(format!(
+            "property `{key}` cannot store lists and maps nested more than {MAX_VALUE_NESTING} levels deep"
+        )))
+    } else if value.is_storable() {
         Ok(())
     } else {
         Err(MyGraphError::Type(format!("property `{key}` cannot store a value of type {}", value.type_name())))

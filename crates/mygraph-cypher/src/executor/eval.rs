@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 
-use mygraph_core::{Graph, MyGraphError, NodeId, RelId, Result, Value};
+use mygraph_core::{Graph, MyGraphError, NodeId, RelId, Result, Value, MAX_VALUE_NESTING};
 use regex::Regex;
 
 use crate::ast::{is_aggregate_function, BinaryOp, Expr, UnaryOp};
@@ -55,6 +55,23 @@ impl Val {
                 rels: p.relationships.iter().map(|r| r.id).collect(),
             },
         }
+    }
+
+    /// Fails when lists and maps nest too deep to be stored. Applied to every
+    /// projected value: otherwise each `WITH [x] AS x` adds a level, and
+    /// values are copied, compared and freed recursively.
+    pub fn check_nesting(&self) -> Result<()> {
+        fn deeper(v: &Val, levels: usize) -> bool {
+            match v {
+                Val::List(items) => levels == 0 || items.iter().any(|v| deeper(v, levels - 1)),
+                Val::Map(map) => levels == 0 || map.values().any(|v| deeper(v, levels - 1)),
+                _ => false,
+            }
+        }
+        if deeper(self, MAX_VALUE_NESTING) {
+            return Err(type_err(format!("lists and maps cannot nest more than {MAX_VALUE_NESTING} levels deep")));
+        }
+        Ok(())
     }
 
     /// Converts to a storable property value.
@@ -366,25 +383,48 @@ impl RegexCache {
     }
 }
 
+/// The operand an operator evaluates first; `None` for everything else.
+fn first_operand(e: &Expr) -> Option<&Expr> {
+    match e {
+        Expr::Property(x, _) | Expr::Index(x, _) | Expr::Unary(_, x) | Expr::Binary(_, x, _) => Some(x),
+        Expr::IsNull { expr: x, .. } | Expr::HasLabels(x, _) => Some(x),
+        _ => None,
+    }
+}
+
+/// Operator chains up to this long are evaluated by recursion, which saves
+/// allocating a list of operators for every row.
+const SHORT_CHAIN: usize = 3;
+
 impl Env<'_> {
     pub fn eval(&self, e: &Expr, row: &Row) -> Result<Val> {
+        let Some(first) = first_operand(e) else { return self.eval_operand(e, row) };
+        if std::iter::successors(Some(first), |x| first_operand(x)).nth(SHORT_CHAIN).is_none() {
+            let v = self.eval(first, row)?;
+            return self.apply(e, v, row);
+        }
+        // A chain such as `1 + 2 + 3 + …` is as deep as it is long: go down to
+        // its first operand and apply the operators in a loop, so that only
+        // nested expressions use the call stack.
+        let mut operators = vec![e];
+        let mut operand = first;
+        while let Some(next) = first_operand(operand) {
+            operators.push(operand);
+            operand = next;
+        }
+        let mut v = self.eval_operand(operand, row)?;
+        for op in operators.into_iter().rev() {
+            v = self.apply(op, v, row)?;
+        }
+        Ok(v)
+    }
+
+    /// Applies operator `e` to `v`, the value of its [`first_operand`].
+    fn apply(&self, e: &Expr, v: Val, row: &Row) -> Result<Val> {
         match e {
-            Expr::Literal(v) => Ok(Val::from_value(v)),
-            Expr::Parameter(name) => self
-                .params
-                .get(name)
-                .cloned()
-                .ok_or_else(|| MyGraphError::Semantic(format!("missing parameter `${name}`"))),
-            Expr::Variable(name) => row
-                .get(name)
-                .cloned()
-                .ok_or_else(|| MyGraphError::Semantic(format!("variable `{name}` is not defined"))),
-            Expr::Property(base, key) => {
-                let b = self.eval(base, row)?;
-                self.property(&b, key)
-            }
-            Expr::Index(base, idx) => {
-                let (b, i) = (self.eval(base, row)?, self.eval(idx, row)?);
+            Expr::Property(_, key) => self.property(&v, key),
+            Expr::Index(_, idx) => {
+                let (b, i) = (v, self.eval(idx, row)?);
                 match (&b, &i) {
                     (Val::Null, _) | (_, Val::Null) => Ok(Val::Null),
                     (Val::List(items), Val::Int(i)) => {
@@ -396,35 +436,46 @@ impl Env<'_> {
                     _ => Err(type_err(format!("cannot index {} with {}", b.type_name(), i.type_name()))),
                 }
             }
-            Expr::List(items) => Ok(Val::List(items.iter().map(|i| self.eval(i, row)).collect::<Result<_>>()?)),
-            Expr::Map(entries) => {
-                Ok(Val::Map(entries.iter().map(|(k, v)| Ok((k.clone(), self.eval(v, row)?))).collect::<Result<_>>()?))
-            }
-            Expr::Unary(op, inner) => {
-                let v = self.eval(inner, row)?;
-                match (op, v) {
-                    (UnaryOp::Not, v) => Ok(from_truth(truth(&v, "NOT")?.map(|b| !b))),
-                    (_, Val::Null) => Ok(Val::Null),
-                    (UnaryOp::Neg, Val::Int(i)) => {
-                        Ok(Val::Int(i.checked_neg().ok_or_else(|| MyGraphError::Execution("integer overflow".into()))?))
-                    }
-                    (UnaryOp::Neg, Val::Float(f)) => Ok(Val::Float(-f)),
-                    (UnaryOp::Pos, v @ (Val::Int(_) | Val::Float(_))) => Ok(v),
-                    (_, v) => Err(type_err(format!("unary {op:?} expects a number, got {}", v.type_name()))),
+            Expr::Unary(op, _) => match (op, v) {
+                (UnaryOp::Not, v) => Ok(from_truth(truth(&v, "NOT")?.map(|b| !b))),
+                (_, Val::Null) => Ok(Val::Null),
+                (UnaryOp::Neg, Val::Int(i)) => {
+                    Ok(Val::Int(i.checked_neg().ok_or_else(|| MyGraphError::Execution("integer overflow".into()))?))
                 }
-            }
-            Expr::Binary(op, l, r) => self.binary(*op, l, r, row),
-            Expr::IsNull { expr, negated } => {
-                let is_null = matches!(self.eval(expr, row)?, Val::Null);
-                Ok(Val::Bool(is_null != *negated))
-            }
-            Expr::HasLabels(expr, labels) => match self.eval(expr, row)? {
+                (UnaryOp::Neg, Val::Float(f)) => Ok(Val::Float(-f)),
+                (UnaryOp::Pos, v @ (Val::Int(_) | Val::Float(_))) => Ok(v),
+                (_, v) => Err(type_err(format!("unary {op:?} expects a number, got {}", v.type_name()))),
+            },
+            Expr::Binary(op, _, r) => self.binary(*op, v, r, row),
+            Expr::IsNull { negated, .. } => Ok(Val::Bool(matches!(v, Val::Null) != *negated)),
+            Expr::HasLabels(_, labels) => match v {
                 Val::Null => Ok(Val::Null),
                 Val::Node(id) => Ok(Val::Bool(
                     self.graph.node(id).is_some_and(|n| labels.iter().all(|l| self.graph.node_has_label(n, l))),
                 )),
                 other => Err(type_err(format!("label check expects a NODE, got {}", other.type_name()))),
             },
+            _ => unreachable!("only called for expressions with a first operand"),
+        }
+    }
+
+    /// Evaluates an expression without a [`first_operand`].
+    fn eval_operand(&self, e: &Expr, row: &Row) -> Result<Val> {
+        match e {
+            Expr::Literal(v) => Ok(Val::from_value(v)),
+            Expr::Parameter(name) => self
+                .params
+                .get(name)
+                .cloned()
+                .ok_or_else(|| MyGraphError::Semantic(format!("missing parameter `${name}`"))),
+            Expr::Variable(name) => row
+                .get(name)
+                .cloned()
+                .ok_or_else(|| MyGraphError::Semantic(format!("variable `{name}` is not defined"))),
+            Expr::List(items) => Ok(Val::List(items.iter().map(|i| self.eval(i, row)).collect::<Result<_>>()?)),
+            Expr::Map(entries) => {
+                Ok(Val::Map(entries.iter().map(|(k, v)| Ok((k.clone(), self.eval(v, row)?))).collect::<Result<_>>()?))
+            }
             Expr::FunctionCall { name, args, .. } => {
                 if is_aggregate_function(name) {
                     return Err(MyGraphError::Semantic(format!(
@@ -449,6 +500,12 @@ impl Env<'_> {
                 }
                 default.as_ref().map_or(Ok(Val::Null), |d| self.eval(d, row))
             }
+            Expr::Property(..)
+            | Expr::Index(..)
+            | Expr::Unary(..)
+            | Expr::Binary(..)
+            | Expr::IsNull { .. }
+            | Expr::HasLabels(..) => unreachable!("evaluated by apply"),
         }
     }
 
@@ -466,10 +523,10 @@ impl Env<'_> {
         })
     }
 
-    fn binary(&self, op: BinaryOp, l: &Expr, r: &Expr, row: &Row) -> Result<Val> {
+    fn binary(&self, op: BinaryOp, a: Val, r: &Expr, row: &Row) -> Result<Val> {
         match op {
             BinaryOp::And => {
-                let a = truth(&self.eval(l, row)?, "AND")?;
+                let a = truth(&a, "AND")?;
                 if a == Some(false) {
                     return Ok(Val::Bool(false));
                 }
@@ -481,7 +538,7 @@ impl Env<'_> {
                 });
             }
             BinaryOp::Or => {
-                let a = truth(&self.eval(l, row)?, "OR")?;
+                let a = truth(&a, "OR")?;
                 if a == Some(true) {
                     return Ok(Val::Bool(true));
                 }
@@ -493,7 +550,7 @@ impl Env<'_> {
                 });
             }
             BinaryOp::Xor => {
-                let a = truth(&self.eval(l, row)?, "XOR")?;
+                let a = truth(&a, "XOR")?;
                 let b = truth(&self.eval(r, row)?, "XOR")?;
                 return Ok(match (a, b) {
                     (Some(a), Some(b)) => Val::Bool(a != b),
@@ -502,7 +559,7 @@ impl Env<'_> {
             }
             _ => {}
         }
-        let (a, b) = (self.eval(l, row)?, self.eval(r, row)?);
+        let b = self.eval(r, row)?;
         Ok(match op {
             BinaryOp::Eq => from_truth(equals(&a, &b)),
             BinaryOp::Neq => from_truth(equals(&a, &b).map(|x| !x)),

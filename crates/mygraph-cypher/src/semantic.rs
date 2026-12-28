@@ -6,6 +6,22 @@ use mygraph_core::{MyGraphError, Result};
 
 use crate::ast::*;
 
+/// Most paths plus relationships in the patterns of one `MATCH` or `MERGE`.
+/// Matching recurses once for each, and running out of stack aborts the process.
+pub const MAX_PATTERN_ELEMENTS: usize = 300;
+
+/// Checks the size of patterns that are matched against the graph.
+fn check_pattern_size(patterns: &[PathPattern]) -> Result<()> {
+    let elements: usize = patterns.iter().map(|p| 1 + p.steps.len()).sum();
+    if elements > MAX_PATTERN_ELEMENTS {
+        return Err(MyGraphError::Semantic(format!(
+            "the pattern has {elements} paths and relationships, more than the {MAX_PATTERN_ELEMENTS} supported; \
+             split it into several clauses"
+        )));
+    }
+    Ok(())
+}
+
 pub fn check_query(q: &Query) -> Result<()> {
     let mut first_columns: Option<Vec<String>> = None;
     for (i, part) in q.parts.iter().enumerate() {
@@ -39,6 +55,7 @@ fn check_single(q: &SingleQuery) -> Result<Option<Vec<String>>> {
     for clause in &q.clauses {
         match clause {
             Clause::Match { patterns, filter, .. } => {
+                check_pattern_size(patterns)?;
                 for p in patterns {
                     for v in p.variables() {
                         scope.insert(v.to_string());
@@ -85,6 +102,7 @@ fn check_single(q: &SingleQuery) -> Result<Option<Vec<String>>> {
                 check_patterns(patterns, &scope)?;
             }
             Clause::Merge { pattern, on_create, on_match } => {
+                check_pattern_size(std::slice::from_ref(pattern))?;
                 check_merge_pattern(pattern, &scope)?;
                 check_patterns(std::slice::from_ref(pattern), &scope)?;
                 for v in pattern.variables() {
