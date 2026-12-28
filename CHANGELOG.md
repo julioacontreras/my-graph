@@ -2,18 +2,26 @@
 
 ## Unreleased
 
-A single query can no longer take the whole server down, and queries with
-several `MATCH` clauses need far less memory. Graphs also take about 45 % less
-memory: 245 bytes per node or relationship instead of 448 in the tree of
-`tree_volume`. All nine queries of LSQB, the
-subgraph benchmark of LDBC, now give the right result:
+Reads no longer wait for writes, a single query can no longer take the whole
+server down, and graphs take half the memory: 225 bytes per node or
+relationship instead of 448 in the tree of `tree_volume`. With an fsync per
+commit, 32 threads and 5% writes, on 6 processors and 60,000 elements:
+
+| `bench_mixed` | Before | Now |
+|---|---|---|
+| Reads | 107,000/s, p99 3.5 ms | 372,000/s, p99 0.02 ms |
+| Writes | 5,600/s, p99 3.6 ms | 19,800/s, p99 3.9 ms |
+| Slowest read during a checkpoint | 7.1 ms | 0.1 ms |
+
+All nine queries of LSQB, the subgraph benchmark of LDBC, now give the right
+result:
 
 | LSQB | Elements | Memory limit | Correct |
 |---|---|---|---|
 | SF0.1, version 0.6.0 | 2.5M | 4 GB | 6 of 9: two syntax errors, one out of memory |
 | SF0.1 | 2.5M | 4 GB | 9 of 9 |
 | SF0.3 | 7.4M | 4 GB | 9 of 9 |
-| SF1 | 26M | 8 GB | 9 of 9, with a peak of 2.8 GiB |
+| SF1 | 26M | 8 GB | 9 of 9, with a peak of 3.0 GiB |
 
 Upgrade notes:
 
@@ -22,6 +30,9 @@ Upgrade notes:
   query fails with `LimitExceeded` instead of risking the whole server. Raise
   the limit with `--query-max-rows N` or remove it with `--query-max-rows 0`.
   The embedded library has no limit by default.
+- Version 0.6 cannot open a data directory that this one left after a crash
+  during a checkpoint. After a normal close it can.
+- While a long read runs, the data it reads that others change is kept twice.
 - The limit counts rows, not bytes: very long lists, or several large queries at
   once, can still exhaust the memory.
 - The order of rows without `ORDER BY` can differ in queries with several
@@ -44,6 +55,20 @@ Upgrade notes:
 
 ### Changed
 
+- Reads see the database as it was when they started, and go on while a
+  transaction is open, a long write runs or a checkpoint is written. A write
+  with nobody reading changes the data in place, as fast as before; a read that
+  arrives then waits for it to end or to be undone, usually microseconds and in
+  the worst case, during a bulk load, about 0.1 s. Any other write works on a
+  copy that shares what it does not touch. Writes still run one at a time.
+- Commits that arrive during an fsync share the next one. With 32 threads
+  writing, from 6,300 to 26,600 commits per second. If an fsync fails, all the
+  commits it was for fail and are undone.
+- Automatic checkpoints run in the background, and `Database::checkpoint` does
+  not stop other threads. The WAL is moved to `wal.prev.log` meanwhile.
+- In exchange for the above, some searches over long adjacency lists are slower:
+  query 9 of LSQB by 14% in SF0.1 and 45% in SF1. Loading the relationships of
+  `tree_volume` through an index takes 60% longer; loading LSQB does not.
 - `MATCH` clauses that follow each other are searched together when the result
   is the same, instead of storing the rows of each one for the next. A `LIMIT`
   stops all of them, and the search starts from the most selective node of any.
@@ -61,6 +86,8 @@ Upgrade notes:
   existing database is near the limit.
 - In the `mygraph-core` crate, `Node` and `Relationship` no longer carry their
   id: `Graph::nodes()` and `Graph::relationships()` return it next to each one.
+- `Node::outgoing()` and `Node::incoming()` return an `Adjacents` instead of a
+  slice, and cloning a `Graph` or a `Catalog` is cheap.
 - `count(*)` no longer visits every match when the last steps of a pattern only
   add to the count: the ways to complete it are counted once per node. Query 1
   of LSQB SF0.1 goes from 6.6 s to 55 ms.

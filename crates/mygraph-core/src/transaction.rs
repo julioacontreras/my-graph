@@ -1,8 +1,7 @@
 //! Write journal and the write context handed to the query executor.
 //!
-//! v0.1 concurrency model: a single writer at a time (enforced by the caller),
-//! with statement- and transaction-level atomicity provided by undo records.
-//! MVCC is planned for a later phase.
+//! There is a single writer at a time (enforced by the caller), with statement-
+//! and transaction-level atomicity provided by undo records.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

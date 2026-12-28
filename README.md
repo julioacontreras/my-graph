@@ -302,9 +302,10 @@ per record.
   `id(n)` to match them: `MATCH (n) WHERE id(n) = 0 RETURN n`.
 - Property indexes are **not** created automatically. See
   [Indexes](#indexes-you-create-them).
-- Scripts that only read (no `CREATE`, `SET`, `REMOVE` or `DELETE`) run at
-  the same time as each other; anything that writes runs alone. An open
-  transaction blocks all other connections. Keep it short.
+- Scripts that only read (no `CREATE`, `MERGE`, `SET`, `REMOVE` or `DELETE`) run
+  at the same time as each other and as writes. They see what was committed
+  when they started. Writes run one at a time: an open transaction makes the
+  writes of all other connections wait. Keep it short.
 
 ### Cypher examples
 
@@ -613,15 +614,15 @@ Current version: **v0.6**.
 | Constraints | Unique and not-null constraints on a node label and property (`CREATE CONSTRAINT ... REQUIRE n.p IS UNIQUE` / `IS NOT NULL`, `DROP CONSTRAINT`, `SHOW CONSTRAINTS`), checked at the end of each statement |
 | Indexes and planning | Label and relationship-type indexes; property indexes for equality and ranges (`CREATE INDEX FOR (n:L) ON (n.p)` or `CREATE INDEX ON :L(p)`, `DROP INDEX`, `SHOW INDEXES`), used by inline properties, `WHERE n.p = x`, `IN`, `<`, `<=`, `>`, `>=` and `STARTS WITH`; `id(n) = x` and `id(r) = x` lookups; each path starts from its most selective node or relationship and `WHERE` is checked as soon as its variables are bound |
 | Paths | Bidirectional breadth-first `shortestPath`, weighted `shortestPath(..., {weight: 'p'})` (bidirectional Dijkstra), `allShortestPaths`; per-schema cache of path searches with change-based invalidation |
-| Transactions | Auto-commit per statement; explicit transactions with commit/rollback (rollback on drop); statement-level atomicity; read-only scripts run concurrently, and long reads on larger graphs use several threads |
-| Storage | WAL (CRC32, fsync on commit) + snapshot checkpoints, crash recovery, torn-write detection, exclusive directory lock |
+| Transactions | Auto-commit per statement; explicit transactions with commit/rollback (rollback on drop); statement-level atomicity; reads do not wait for writes, and long reads on larger graphs use several threads |
+| Storage | WAL (CRC32, fsync on commit, shared by concurrent commits) + snapshot checkpoints in the background, crash recovery, torn-write detection, exclusive directory lock |
 | API | Embedded `Database::in_memory()` / `Database::open(path_or_config)`, `params!` |
 | CLI | `mygraph shell` / `mygraph query`, embedded or connected to a server |
 | Server | `mygraph-server start`: TCP, [protocol v1](PROTOCOL.md), one session per connection, explicit transactions |
 | Python client | [`python/`](python/README.md): `run(cypher)`, CRUD helpers for nodes/relationships, transactions; standard library only |
 
 **Not yet:** composite indexes, composite constraints, a cost-based
-planner, MVCC/concurrent writers, page-based storage, authentication
+planner, concurrent writers, page-based storage, authentication
 (`AUTH` is accepted but not checked), TLS, import/export, security.
 
 ## Development
@@ -780,20 +781,25 @@ inverted, the undo log used for rollback.
   full snapshots, not in pages with a buffer pool. Properties are kept in
   compact sorted arrays with shared key names, and snapshots are written
   and read in chunks, so a graph of 1M nodes and 1M relationships needs
-  about 1 GB (1.5 GB peak while loading). The `Store`
+  about 0.5 GB. The `Store`
   API is designed so the page-based store can replace it in Phase 3.
   `cache_size_mb` is accepted but has no effect yet.
-- **Concurrency:** one reader-writer lock per instance. Read-only scripts
-  share it, so each sees a consistent graph; scripts that write, DDL and
-  explicit transactions hold it alone until they finish. MVCC is Phase 5.
+- **Concurrency:** a read-only script takes the current version of the
+  database, which does not change while it runs, and holds no lock. Writes run
+  one at a time: scripts that write, DDL and explicit transactions wait for
+  each other. A write works on a copy that shares every block it does not touch
+  (`slots.rs`, `cow_map.rs`, `adjacency.rs`) and replaces the current version
+  once it is on disk. When nobody is reading it changes the data in place,
+  which costs less, and starts again on a copy if a read arrives and it takes
+  too long (`crates/mygraph/src/shared.rs`).
 - **Checkpoints** happen when the WAL reaches a size threshold (the
   size of the last snapshot, between 64 MiB and 1 GiB), when `checkpoint()` is called, and on close. They are not time-based
-  yet.
+  yet. Reads and writes go on while the snapshot is written.
 - **`Value::Map`** uses `BTreeMap` (not `HashMap`) so iteration order and the
   binary encoding are deterministic.
 - **Server:** one OS thread per connection over `std::net`, not Tokio.
-  Read-only statements from different connections run in parallel; writes
-  are serialized. Each connection gets its own `Session`
+  Read-only statements from different connections run in parallel, also
+  next to a write; writes are serialized. Each connection gets its own `Session`
   (`Database::session()`), so `USE DATABASE` does not leak between clients.
 - **Leniency:** clauses may follow `CREATE` without a `WITH` in between.
 

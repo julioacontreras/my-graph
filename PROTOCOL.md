@@ -98,8 +98,9 @@ Notes:
 undone), `Transaction`, `Storage`, `Corruption`, `Io`. These are the `MyGraphError` variants. `Protocol` means
 the request itself was malformed.
 
-## Concurrency in v0.1
+## Concurrency
 
-Statements from all connections are serialized. An open transaction blocks
-every other connection until it commits or rolls back (the same as embedded
-mode). MVCC is planned for phase 5.
+Statements that only read run at any time and see what was committed when they
+started. Those that write run one at a time: an open transaction makes the
+writes of every other connection wait until it commits or rolls back (the same
+as embedded mode).

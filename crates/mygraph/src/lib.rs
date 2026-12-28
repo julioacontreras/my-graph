@@ -12,8 +12,8 @@
 //!
 //! Concurrency: a [`Database`] is `Send + Sync`. Scripts made only of
 //! read-only queries (no CREATE, MERGE, SET, REMOVE or DELETE) see the database
-//! as it was when they started, and do not wait for writes, long or short
-//! (except for one that takes less than a millisecond). Writes run one at a
+//! as it was when they started, and do not wait for transactions nor for long
+//! writes, only for the moment that a short one takes. Writes run one at a
 //! time. An explicit [`Transaction`] makes other writes wait until it is
 //! committed or rolled back, and nobody sees its changes before that.
 
