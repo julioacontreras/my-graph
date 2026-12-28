@@ -94,6 +94,13 @@ impl Row {
         Row(self.0.iter().filter(|(id, _)| !Name::is_hidden_id(*id)).cloned().collect())
     }
 
+    /// Like [`Row::visible`], with room to bind more, as [`Row::clone`].
+    pub fn visible_to_extend(&self) -> Row {
+        let mut vars = Vec::with_capacity(self.0.len() + 2);
+        vars.extend(self.0.iter().filter(|(id, _)| !Name::is_hidden_id(*id)).cloned());
+        Row(vars)
+    }
+
     /// Binds everything `other` binds, replacing previous values.
     pub fn extend(&mut self, other: &Row) {
         for (id, v) in &other.0 {

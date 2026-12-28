@@ -28,6 +28,10 @@ The embedded library has no limit by default.
   far less memory, a `LIMIT` stops all of them, and the search starts from the
   most selective node of any. In a tie, paths between nodes already found are
   followed first. The order of rows without `ORDER BY` can differ.
+- `OPTIONAL MATCH`, and any other `MATCH` clauses that cannot be searched
+  together, no longer store their rows for the clause after them when there are
+  many: each row goes through all of them as it is found, in several threads if
+  the search is long. A `LIMIT` stops them all.
 
 ## 0.6.0
 

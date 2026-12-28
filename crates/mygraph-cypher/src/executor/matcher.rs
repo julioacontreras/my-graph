@@ -248,7 +248,7 @@ pub(crate) struct Matcher<'e, 'g> {
 }
 
 /// How to run one MATCH clause, or several in a row. Independent of the thread that runs it.
-struct Plan {
+pub(crate) struct Plan {
     pats: Vec<Planned>,
     /// Conjuncts needing no pattern variable: checked once per input row.
     pre: Vec<Conjunct>,
@@ -536,6 +536,15 @@ impl<'e, 'g> Matcher<'e, 'g> {
         self
     }
 
+    /// The plan, to run it in other threads.
+    pub fn into_plan(self) -> Arc<Plan> {
+        self.plan
+    }
+
+    pub fn with_plan(env: &'e Env<'g>, plan: Arc<Plan>) -> Self {
+        Matcher { env, plan }
+    }
+
     /// A path planned in written order (anchored on its first node).
     fn written_order(&self, clause: usize, p: PathPattern) -> Planned {
         let written = p.name.is_some().then(|| p.clone());
@@ -735,12 +744,16 @@ impl<'e, 'g> Matcher<'e, 'g> {
 
     /// Sends the matches for one input row to `out`, until it is full.
     pub fn run(&self, row: &Row, out: &mut dyn Sink) -> Result<()> {
+        self.run_in(&mut row.clone(), out)
+    }
+
+    /// Like [`Matcher::run`], in a row that it extends and then restores.
+    pub fn run_in(&self, row: &mut Row, out: &mut dyn Sink) -> Result<()> {
         if self.admits(row)? {
-            let mut row = row.clone();
             if self.plan.clauses == 1 {
-                self.match_patterns(0, &mut row, &mut [Vec::new()], out)?; // the usual case, without allocating
+                self.match_patterns(0, row, &mut [Vec::new()], out)?; // the usual case, without allocating
             } else {
-                self.match_patterns(0, &mut row, &mut self.none_used(), out)?;
+                self.match_patterns(0, row, &mut self.none_used(), out)?;
             }
         }
         Ok(())

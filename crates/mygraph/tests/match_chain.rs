@@ -225,3 +225,105 @@ fn chains_longer_than_the_stack_allows_are_split() {
     };
     std::thread::Builder::new().stack_size(2 * 1024 * 1024).spawn(run).unwrap().join().unwrap();
 }
+
+/// With many rows between the clauses, each row goes through all of them
+/// instead of being stored. `n` sets how many copies of every row there are.
+fn copies(n: usize, matches: &[&str]) -> Vec<String> {
+    let mut all = vec![format!("UNWIND range(1, {n}) AS k MATCH (a)")];
+    all.extend(matches.iter().map(|m| m.to_string()));
+    all
+}
+
+/// The rows in the order they are returned.
+fn ordered(db: &Database, q: &str) -> Vec<Vec<Value>> {
+    db.execute(q, params! {}).unwrap_or_else(|e| panic!("{q}: {e}")).rows
+}
+
+#[test]
+fn stages_give_the_same_rows_with_few_and_with_many() {
+    let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+    let [serial, split] = databases();
+    random_graph(&serial, &mut Rng(5), 10, 18);
+    random_graph(&split, &mut Rng(5), 10, 18);
+    let mut nulls = 0;
+    for _ in 0..25 {
+        let mut matches = Vec::new();
+        for _ in 0..1 + rng.next(3) {
+            let optional = rng.pick(&["OPTIONAL ", "OPTIONAL ", ""]);
+            let from = rng.pick(&["a", "a", "b"]);
+            let step = rng.pick(&["-[:R]->", "<-[:S]-", "--", "-[:R*1..2]->", "-[:R|S {w: 1}]->", "-[*0..1]-"]);
+            let to = rng.pick(&["(b)", "(b:B)", "(c {g: 1})", "()", "(c)-[:S]-(d)", "(b), (c:A {i: 3})"]);
+            let filter = rng.pick(&["", "", " WHERE a.g < 2", " WHERE NOT (a)-[:S]->()", " WHERE a.i + 1 > 4"]);
+            matches.push(format!("{optional}MATCH ({from}){step}{to}{filter}"));
+        }
+        let matches: Vec<&str> = matches.iter().map(String::as_str).collect();
+        // 10 rows are stored; 270 are not
+        for n in [1, 27] {
+            let all = copies(n, &matches);
+            for db in [&serial, &split] {
+                check(db, &all, "RETURN count(*)");
+                check(db, &all, "RETURN a.g, k % 2, count(*), min(a.i)");
+                if number(db, &format!("{} RETURN count(*)", all.join(" WITH * "))) < 5_000 {
+                    check(db, &all, "RETURN *");
+                }
+            }
+            // the order does not depend on the threads
+            let q = format!("{} RETURN * LIMIT 3000", all.join(" "));
+            assert_eq!(ordered(&serial, &q), ordered(&split, &q), "{q}");
+            let q = format!("{} RETURN a.i, count(*)", all.join(" "));
+            let rows = ordered(&serial, &q);
+            assert_eq!(rows, ordered(&split, &q), "{q}");
+            nulls += rows.len();
+        }
+    }
+    assert!(nulls > 150, "the chains must find something: {nulls}");
+}
+
+#[test]
+fn optional_stages_do_not_store_their_rows() {
+    for tuning in [Tuning::off(), Tuning::forced()] {
+        let db = Database::open(Config::default().tuning(tuning).query_max_rows(1_000)).unwrap();
+        db.execute("UNWIND range(0, 599) AS i CREATE (:M {i: i})", params! {}).unwrap();
+        db.execute("UNWIND range(0, 9) AS i CREATE (:P {i: i})", params! {}).unwrap();
+        for (kind, every) in [("LIKES", 2), ("REPLY", 3)] {
+            let q = format!("MATCH (m:M), (p:P) WHERE m.i % {every} = 0 AND p.i < 5 CREATE (m)<-[:{kind}]-(p)");
+            for lo in [0, 300] {
+                let part = q.replace("WHERE", &format!("WHERE m.i >= {lo} AND m.i < {lo} + 300 AND"));
+                db.execute(&part, params! {}).unwrap();
+            }
+        }
+        // the seventh query of LSQB: 100 messages with both, 200 and 100 with one, 200 with none
+        let q = "MATCH (m:M) OPTIONAL MATCH (m)<-[:LIKES]-(l) OPTIONAL MATCH (m)<-[:REPLY]-(r) RETURN count(*)";
+        assert_eq!(number(&db, q), 100 * 25 + 200 * 5 + 100 * 5 + 200);
+        let q = q.replace("count(*)", "count(l), count(r)");
+        assert_eq!(ordered(&db, &q), [[Value::Integer(100 * 25 + 200 * 5), Value::Integer(100 * 25 + 100 * 5)]]);
+        let apart = q.replace(") OPTIONAL", ") WITH * OPTIONAL");
+        assert!(matches!(db.execute(&apart, params! {}), Err(MyGraphError::LimitExceeded(_))));
+        // rows that are returned still count
+        let all = q.replace("count(l), count(r)", "m, l, r");
+        assert!(matches!(db.execute(&all, params! {}), Err(MyGraphError::LimitExceeded(_))));
+        assert_eq!(ordered(&db, &format!("{all} LIMIT 900")).len(), 900);
+    }
+}
+
+#[test]
+fn a_limit_stops_every_stage() {
+    for db in databases() {
+        db.execute("UNWIND range(1, 2000) AS i CREATE (:N {i: i})", params! {}).unwrap();
+        let q =
+            "MATCH (a:N) OPTIONAL MATCH (b:N) OPTIONAL MATCH (c:N) OPTIONAL MATCH (d:X) RETURN a.i, d SKIP 2 LIMIT 5";
+        assert_eq!(ordered(&db, q), vec![vec![Value::Integer(1), Value::Null]; 5]);
+    }
+}
+
+#[test]
+fn many_optional_stages_do_not_overflow_the_stack() {
+    let run = || {
+        for db in databases() {
+            db.execute("UNWIND range(1, 300) AS i CREATE (:C)-[:N]->(:D)", params! {}).unwrap();
+            let q = format!("MATCH (a:C) {} RETURN count(*)", "OPTIONAL MATCH (a)-[:N]->(b) ".repeat(1_000));
+            assert_eq!(number(&db, &q), 300);
+        }
+    };
+    std::thread::Builder::new().stack_size(2 * 1024 * 1024).spawn(run).unwrap().join().unwrap();
+}

@@ -10,6 +10,7 @@ mod functions;
 mod matcher;
 mod paths;
 mod procedures;
+mod stages;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::AddAssign;
@@ -204,18 +205,17 @@ impl Executor<'_> {
         while let Some((i, clause)) = clauses.next() {
             self.meter.next_clause();
             rows = match clause {
-                Clause::Match { optional, .. } => {
-                    let joined = rows.first().map_or(1, |row| joinable(&q.clauses[i..], row));
-                    clauses.by_ref().take(joined - 1).for_each(drop);
-                    let matches: Vec<Match<'_>> = q.clauses[i..i + joined].iter().filter_map(as_match).collect();
-                    let next = q.clauses.get(i + joined);
+                Clause::Match { .. } => {
+                    let (stages, used) = stages::split(&q.clauses[i..], rows.first());
+                    clauses.by_ref().take(used - 1).for_each(drop);
+                    let next = q.clauses.get(i + used);
                     let g = target.graph();
                     if let Some(p) = aggregated(next) {
                         // group the matches as they are found, without storing them
                         clauses.next();
                         let env = self.env(g);
                         let mut groups = Groups::new(&env, Arc::new(Projected::new(self.names, p, None)?));
-                        self.match_into(g, rows, *optional, &matches, Some(p), Output::Groups(&mut groups))?;
+                        self.match_stages(g, rows, &stages, Some(p), Output::Groups(&mut groups))?;
                         let projected = self.finish_projection(g, groups.finish()?, p)?;
                         match next {
                             Some(Clause::With { filter: Some(f), .. }) => filter_rows(&self.env(g), projected, f)?,
@@ -233,7 +233,7 @@ impl Executor<'_> {
                             _ => None,
                         };
                         let mut found = Rows { rows: Vec::new(), max: self.rows_needed(g, next), meter: self.meter };
-                        self.match_into(g, rows, *optional, &matches, next, Output::Rows(&mut found))?;
+                        self.match_stages(g, rows, &stages, next, Output::Rows(&mut found))?;
                         found.rows
                     }
                 }
@@ -351,42 +351,6 @@ impl Executor<'_> {
         let Some(skip) = p.skip.as_ref().map_or(Some(0), count) else { return usize::MAX };
         // `RETURN *` takes its columns from the first row, even with LIMIT 0
         limit.saturating_add(skip).max(1)
-    }
-
-    /// Sends the matches of every input row to `out`: the rows that `matches`,
-    /// clauses that can be searched together, give one after another. `next` is
-    /// the projection that receives them, if any.
-    fn match_into(
-        &self,
-        graph: &Graph,
-        rows: Vec<Row>,
-        optional: bool,
-        matches: &[Match<'_>],
-        next: Option<&Projection>,
-        mut out: Output<'_, '_, '_>,
-    ) -> Result<()> {
-        let Some(sample) = rows.first() else { return Ok(()) };
-        let env = self.env(graph);
-        let mut matcher = Matcher::join(&env, matches, sample);
-        if let [(patterns, filter)] = matches {
-            if matcher::only_reachability(patterns, *filter, next, sample) {
-                matcher = matcher.reach_only();
-            }
-        }
-        for mut row in rows {
-            if out.sink().full() {
-                break;
-            }
-            if out.matches(&matcher, &row, self.adaptive)? == 0 && optional {
-                for v in matches.iter().flat_map(|(patterns, _)| *patterns).flat_map(|p| p.variables()) {
-                    if !row.contains(v) {
-                        row.insert(v, Val::Null);
-                    }
-                }
-                out.sink().push(&row)?;
-            }
-        }
-        Ok(())
     }
 
     // ---- CREATE ----
@@ -857,7 +821,7 @@ fn as_match(clause: &Clause) -> Option<Match<'_>> {
 /// How many of `clauses`, the first of which is a MATCH, can be searched
 /// together: always 1 or more. Together, the rows of one MATCH are not stored
 /// to run the next, a `LIMIT` stops all of them, and the search can start from
-/// the most selective node of any. `row` is an input row.
+/// the most selective node of any. `bound` tells the variables of earlier clauses.
 ///
 /// They are only joined when the rows found are the same:
 /// - `OPTIONAL MATCH` keeps rows that others discard.
@@ -867,7 +831,7 @@ fn as_match(clause: &Clause) -> Option<Match<'_>> {
 /// - A condition that can fail must not run for rows that an earlier MATCH
 ///   discards.
 /// - The search recurses for each element of the patterns.
-fn joinable(clauses: &[Clause], row: &Row) -> usize {
+fn joinable(clauses: &[Clause], bound: &dyn Fn(&Name) -> bool) -> usize {
     if !matches!(clauses.get(1), Some(Clause::Match { optional: false, .. })) {
         return 1; // the usual case, without looking further
     }
@@ -881,7 +845,7 @@ fn joinable(clauses: &[Clause], row: &Row) -> usize {
         let plain = patterns.iter().all(|p| p.shortest.is_none() && p.steps.iter().all(|(r, _)| r.length.is_none()));
         // a path name is bound once, by the first clause that has it
         let clash = vars().any(|v| path_names.contains(v)) || names().any(|v| local.contains(v));
-        local.extend(vars().filter(|v| !row.contains(v)).cloned());
+        local.extend(vars().filter(|v| !bound(v)).cloned());
         path_names.extend(names().cloned());
         depth += crate::semantic::search_depth(patterns, filter.as_ref());
         if !plain
@@ -941,6 +905,14 @@ enum Output<'o, 'e, 'g> {
 }
 
 impl Output<'_, '_, '_> {
+    /// Whether it needs no more rows.
+    fn full(&self) -> bool {
+        match self {
+            Output::Rows(r) => r.full(),
+            Output::Groups(g) => g.full(),
+        }
+    }
+
     fn sink(&mut self) -> &mut dyn Sink {
         match self {
             Output::Rows(r) => *r,
