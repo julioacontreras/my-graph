@@ -171,3 +171,17 @@ fn an_endless_query_stops_and_the_others_go_on() {
     assert!(served > 10, "only {served} queries served meanwhile");
     assert_eq!(endless.join().unwrap().rows("RETURN 1"), vec![Value::List(vec![Value::Integer(1)])]);
 }
+
+#[test]
+fn a_query_with_too_many_rows_fails_and_the_others_go_on() {
+    let addr = serve(Database::open(Config::default().query_max_rows(1_000)).unwrap());
+    let (mut c, mut other) = (Client::connect(&addr), Client::connect(&addr));
+    c.rows("UNWIND range(1, 100) AS i CREATE (:N {i: i})");
+    let (t, p) = c.query("MATCH (a:N) WITH * MATCH (b:N) WITH * MATCH (c:N) RETURN count(*)", PropertyMap::new());
+    assert_eq!((t, p.get("code")), (MessageType::Error, Some(&Value::from("LimitExceeded"))));
+    let million = vec![Value::List(vec![Value::Integer(1_000_000)])];
+    // searched together, the same rows are counted without keeping them
+    for c in [&mut other, &mut c] {
+        assert_eq!(c.rows("MATCH (a:N) MATCH (b:N) MATCH (c:N) RETURN count(*)"), million);
+    }
+}

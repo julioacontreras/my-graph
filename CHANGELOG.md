@@ -2,12 +2,18 @@
 
 ## Unreleased
 
+Upgrade notes: the server now limits the rows that each clause of a query keeps
+in memory, by default to those that fit in half of it (about 2 million in 4 GiB).
+A larger query fails with `LimitExceeded` instead of risking the whole server.
+Raise the limit with `--query-max-rows N` or remove it with `--query-max-rows 0`.
+The embedded library has no limit by default.
+
 ### Added
 
 - Patterns as conditions in `WHERE`: `WHERE NOT (a)-[:KNOWS]->(b)`. As in other
   Cypher databases, `(a) - -(b)` is now the pattern `(a)--(b)` and no longer a
   double minus.
-- Limits per query, off by default: `Config::query_timeout` and
+- Limits per query: `Config::query_timeout` and
   `Config::query_max_rows`, or `--query-timeout SECONDS` and
   `--query-max-rows N` in the server. A statement beyond a limit is undone and
   fails with the new error `LimitExceeded` (`LimitError` in the Python client).

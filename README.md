@@ -544,14 +544,18 @@ being updated, and results are always the same as without the cache.
 
 ### Query limits
 
-By default a query may run for as long and use as much memory as it needs, so
-one careless query (`MATCH p = (a)-[*]->(b) RETURN p` on a dense graph) can
-take the whole server down. Two limits prevent it:
+One careless query (`MATCH p = (a)-[*]->(b) RETURN p` on a dense graph) could
+run forever or use all the memory. Two limits prevent it:
 
 | Limit | Server | Embedded |
 |---|---|---|
-| Longest a statement may run | `--query-timeout SECONDS` | `Config::query_timeout(duration)` |
-| Most rows each clause may keep in memory | `--query-max-rows N` | `Config::query_max_rows(n)` |
+| Longest a statement may run | `--query-timeout SECONDS` (no limit by default) | `Config::query_timeout(duration)` (no limit by default) |
+| Most rows each clause may keep in memory | `--query-max-rows N` (by default, from the memory; `0` for no limit) | `Config::query_max_rows(n)` (no limit by default) |
+
+The default of the server is one row per 2 KiB of memory: about 2 million rows in
+4 GiB. It uses the memory limit of the container or service, or else the memory
+of the machine (on Linux; elsewhere it assumes 4 GiB), and prints the number when
+it starts.
 
 - A statement beyond a limit fails with a `LimitExceeded` error and changes
   nothing. In an explicit transaction the earlier statements are kept.
@@ -559,7 +563,10 @@ take the whole server down. Two limits prevent it:
   regularly, but sorting a long result is not interrupted.
 - The rows are those found or unwound, the groups, and the values of
   `collect()` and of `DISTINCT` aggregates. `count`, `sum`, `avg`, `min` and
-  `max` keep one row however many they read. Rows are counted, not bytes.
+  `max` keep one row however many they read.
+- Rows are counted, not bytes. Rows with long strings or lists, or several large
+  queries at once, can still use all the memory. So can a graph that needs more
+  than half of it: set a lower limit then.
 - Index and constraint creation have no limit.
 
 ### Large graphs

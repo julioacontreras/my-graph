@@ -3,6 +3,8 @@
 //!
 //! Without `--data` the instance is in-memory.
 
+mod memory;
+
 use std::net::TcpListener;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -16,8 +18,9 @@ const USAGE: &str = "usage:
 
 defaults: --host 127.0.0.1 --port 6660, in-memory without --data,
 --threads (most threads that queries use) the number of processors,
-no --query-timeout (longest a statement may run) and no --query-max-rows (most
-rows each clause of a query may keep in memory)";
+no --query-timeout (longest a statement may run),
+--query-max-rows (most rows each clause of a query may keep in memory) as many
+as fit in half of the memory, about 2 million in 4 GiB; 0 for no limit";
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
@@ -26,6 +29,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     let mut config = Config::default();
+    let mut max_rows = None;
     let (mut host, mut port, mut data) = ("127.0.0.1".to_string(), 6660u16, None::<String>);
     while let Some(a) = args.next() {
         let value = match a.as_str() {
@@ -71,8 +75,8 @@ fn main() -> ExitCode {
                 }
             },
             "--query-max-rows" => match value.parse() {
-                Ok(n) if n > 0 => config = config.query_max_rows(n),
-                _ => {
+                Ok(n) => max_rows = Some(n),
+                Err(_) => {
                     eprintln!("invalid number of rows `{value}`");
                     return ExitCode::from(2);
                 }
@@ -81,6 +85,10 @@ fn main() -> ExitCode {
         }
     }
 
+    let max_rows = max_rows.unwrap_or_else(memory::default_max_rows);
+    if max_rows > 0 {
+        config = config.query_max_rows(max_rows);
+    }
     if let Some(dir) = &data {
         config = config.storage_path(dir);
     }
@@ -105,6 +113,10 @@ fn main() -> ExitCode {
         env!("CARGO_PKG_VERSION"),
         data.as_deref().unwrap_or("in-memory")
     );
+    match max_rows {
+        0 => println!("Each clause of a query may keep any number of rows"),
+        n => println!("Each clause of a query may keep {n} rows (--query-max-rows)"),
+    }
     match mygraph_server::serve(listener, db) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
