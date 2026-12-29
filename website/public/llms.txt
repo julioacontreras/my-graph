@@ -2,7 +2,7 @@
 
 > MyGraph is an open-source (MIT) property-graph database written in Rust and queried with Cypher. It runs embedded in a Rust program or as a TCP server (port 6660), with a Python client and a CLI. The graph lives in memory and is persisted with a write-ahead log and snapshots.
 
-Cypher support includes MERGE (ON CREATE / ON MATCH), UNION / UNION ALL, =~ regular expressions, unique and not-null constraints (CREATE CONSTRAINT ... REQUIRE n.p IS UNIQUE | IS NOT NULL) and built-in procedures (CALL db.labels(), db.relationshipTypes(), db.propertyKeys(), db.indexes(), db.constraints(), db.strategy(), dbms.procedures()).
+Cypher support includes MERGE (ON CREATE / ON MATCH), UNION / UNION ALL, =~ regular expressions, list comprehensions ([x IN list WHERE condition | expression]), unique and not-null constraints (CREATE CONSTRAINT ... REQUIRE n.p IS UNIQUE | IS NOT NULL) and built-in procedures (CALL db.labels(), db.relationshipTypes(), db.propertyKeys(), db.indexes(), db.constraints(), db.strategy(), dbms.procedures()).
 
 Performance: from 10,000 nodes plus relationships, reads that take over 0.25 ms are split between threads automatically (`Config::threads(n)`, `mygraph-server --threads N`). `MATCH (a)-[:T*1..k]->(b) RETURN DISTINCT b` and `count(DISTINCT b)` visit each node once. Rows have no fixed order without ORDER BY.
 
