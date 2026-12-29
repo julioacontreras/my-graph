@@ -12,7 +12,7 @@ if (!version) throw new Error("version not found in [workspace.package] of Cargo
 
 let stars = null;
 try {
-  const res = await fetch("https://api.github.com/repos/julioacontreras/my-graph", {
+  const res = await fetch("https://api.github.com/repos/julioacontreras/my-graph-2", {
     headers: { Accept: "application/vnd.github+json", "User-Agent": "mygraph-website-build" },
     signal: AbortSignal.timeout(5000),
   });

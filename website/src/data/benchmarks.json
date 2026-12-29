@@ -616,7 +616,7 @@
       },
       {
         "name": "MyGraph",
-        "url": "https://github.com/julioacontreras/my-graph/blob/main/LICENSE"
+        "url": "https://github.com/julioacontreras/my-graph-2/blob/main/LICENSE"
       }
     ]
   },
@@ -625,7 +625,7 @@
     "memgraph/memgraph:3.15.0",
     "dgraph/standalone:v25.5.2",
     "arcadedata/arcadedb:26.12.1",
-    "mygraph 0.7.0 (local image, commit 8b38b76)"
+    "mygraph 0.7.0 (local image, commit 1dafcff)"
   ],
   "bySize": {
     "versions": [

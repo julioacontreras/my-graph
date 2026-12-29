@@ -1,7 +1,7 @@
 # mygraph-client
 
-Rust client for the [MyGraph](https://github.com/julioacontreras/my-graph)
-graph database server. It speaks [wire protocol v1](https://github.com/julioacontreras/my-graph/blob/main/PROTOCOL.md)
+Rust client for the [MyGraph](https://github.com/julioacontreras/my-graph-2)
+graph database server. It speaks [wire protocol v1](https://github.com/julioacontreras/my-graph-2/blob/main/PROTOCOL.md)
 over TCP, is synchronous, and has no dependencies outside MyGraph.
 
 ```bash

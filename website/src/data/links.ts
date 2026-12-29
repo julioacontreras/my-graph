@@ -1,4 +1,4 @@
-export const REPO = "https://github.com/julioacontreras/my-graph";
+export const REPO = "https://github.com/julioacontreras/my-graph-2";
 const blob = `${REPO}/blob/main`;
 
 export const links = {
@@ -22,7 +22,7 @@ export const links = {
   designDecisions: `${REPO}#design-decisions-v01`,
   python: `${blob}/python/README.md`,
   dockerHub: "https://hub.docker.com/r/julioacontreras/mygraph",
-  ghcr: "https://github.com/julioacontreras/my-graph/pkgs/container/mygraph",
+  ghcr: "https://github.com/users/julioacontreras/packages/container/package/mygraph",
   pypi: "https://pypi.org/project/mygraph-client/",
   llms: `${import.meta.env.BASE_URL}llms.txt`,
   llmsFull: `${import.meta.env.BASE_URL}llms-full.txt`,

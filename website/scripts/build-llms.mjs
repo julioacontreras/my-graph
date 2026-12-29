@@ -11,15 +11,15 @@ if (start < 0 || end < 0) throw new Error("README sections not found (## Usage /
 
 const body = readme
   .slice(start, end)
-  .replaceAll("](PROTOCOL.md)", "](https://github.com/julioacontreras/my-graph/blob/main/PROTOCOL.md)")
-  .replaceAll("](python/README.md)", "](https://github.com/julioacontreras/my-graph/blob/main/python/README.md)")
-  .replaceAll("](python/)", "](https://github.com/julioacontreras/my-graph/tree/main/python)")
-  .replaceAll("](docker-compose.yml)", "](https://github.com/julioacontreras/my-graph/blob/main/docker-compose.yml)")
-  .replaceAll("](#", "](https://github.com/julioacontreras/my-graph#");
+  .replaceAll("](PROTOCOL.md)", "](https://github.com/julioacontreras/my-graph-2/blob/main/PROTOCOL.md)")
+  .replaceAll("](python/README.md)", "](https://github.com/julioacontreras/my-graph-2/blob/main/python/README.md)")
+  .replaceAll("](python/)", "](https://github.com/julioacontreras/my-graph-2/tree/main/python)")
+  .replaceAll("](docker-compose.yml)", "](https://github.com/julioacontreras/my-graph-2/blob/main/docker-compose.yml)")
+  .replaceAll("](#", "](https://github.com/julioacontreras/my-graph-2#");
 
 const out = `# MyGraph — full quick reference
 
-> Generated from the README of https://github.com/julioacontreras/my-graph.
+> Generated from the README of https://github.com/julioacontreras/my-graph-2.
 > MyGraph is an MIT-licensed property-graph database written in Rust and queried with Cypher.
 
 ${body.trim()}

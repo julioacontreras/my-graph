@@ -1,4 +1,4 @@
-//! Rust client for the [MyGraph](https://github.com/julioacontreras/my-graph)
+//! Rust client for the [MyGraph](https://github.com/julioacontreras/my-graph-2)
 //! graph database server, speaking wire protocol v1 over TCP.
 //!
 //! ```no_run
