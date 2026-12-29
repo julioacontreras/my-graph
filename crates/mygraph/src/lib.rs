@@ -285,14 +285,17 @@ impl Work<'_> {
             Statement::Admin(cmd) => self.run_admin(session, cmd),
             Statement::Query(q) => {
                 let (db, schema) = (session.database.clone(), session.schema.clone());
-                let mut journal = Journal::default();
+                // a copy is dropped if this fails
+                let mut journal = if self.in_place { Journal::default() } else { Journal::without_undo() };
                 match self.execute_in(&db, &schema, q, params, &mut journal) {
                     Ok(r) => {
                         self.persist(&db, &schema, journal)?;
                         Ok(r.into())
                     }
                     Err(e) => {
-                        self.rollback_to(&db, &schema, &mut journal, 0)?;
+                        if self.in_place {
+                            self.rollback_to(&db, &schema, &mut journal, 0)?;
+                        }
                         Err(e)
                     }
                 }
@@ -685,6 +688,32 @@ mod tests {
             s.spawn(move || tx.send(f()).unwrap());
             rx.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| panic!("{what} must not wait"))
         })
+    }
+
+    /// Too many changes to make in place: it uses a copy, which has no undo.
+    #[test]
+    fn a_large_write_is_all_or_nothing() {
+        let db = Database::in_memory().unwrap();
+        let run = |query: &str| db.execute(query, params! {});
+        run("CREATE INDEX FOR (n:N) ON (n.i)").unwrap();
+        run("UNWIND range(1, 60000) AS i CREATE (:N {i: i})").unwrap();
+        run("MATCH (a:N), (b:N) WHERE a.i % 2 = 0 AND b.i = a.i - 1 CREATE (a)-[:R]->(b), (a)-[:R]->(a)").unwrap();
+        // the last node still has relationships, or the last value is not valid
+        assert!(run("MATCH (n:N) WHERE n.i < 60000 DETACH DELETE n WITH n MATCH (m:N) DELETE m, 1").is_err());
+        run("MATCH (n:N {i: 60000}) CREATE (n)-[:R]->(:M)").unwrap();
+        assert!(run("MATCH (n:N) OPTIONAL MATCH (n)-[r:R]->(:N) DELETE r, n").is_err());
+        assert!(run("MATCH (n:N) SET n.i = CASE n.i WHEN 60000 THEN [n] ELSE 0 END").is_err());
+        assert_eq!(count(&db), 60_000);
+        let found = run("MATCH (a:N {i: 59999})<-[r:R]-(b) RETURN b.i").unwrap();
+        assert_eq!(found.rows, vec![vec![Value::Integer(60_000)]]);
+
+        let deleted = run("MATCH (n:N) DETACH DELETE n").unwrap().stats;
+        assert_eq!((deleted.nodes_deleted, deleted.relationships_deleted), (60_000, 60_001));
+        assert_eq!(count(&db), 0);
+        assert!(run("MATCH (n:N {i: 1}) RETURN n").unwrap().rows.is_empty());
+        assert_eq!(run("MATCH ()-[r]->() RETURN count(r)").unwrap().rows, vec![vec![Value::Integer(0)]]);
+        run("CREATE (:N {i: 1})").unwrap();
+        assert_eq!(count(&db), 1);
     }
 
     #[test]

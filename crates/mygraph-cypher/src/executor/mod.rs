@@ -12,7 +12,7 @@ mod paths;
 mod procedures;
 mod stages;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::AddAssign;
 use std::sync::Arc;
 
@@ -239,6 +239,7 @@ impl Executor<'_> {
                 }
                 Clause::Create { patterns } => {
                     let ctx = target.writer()?;
+                    self.meter.expect(rows.len().saturating_mul(patterns.len()))?;
                     for row in rows.iter_mut() {
                         self.meter.work(1)?;
                         for p in patterns {
@@ -273,6 +274,7 @@ impl Executor<'_> {
                 }
                 Clause::Set { items } => {
                     let ctx = target.writer()?;
+                    self.meter.expect(rows.len().saturating_mul(items.len()))?;
                     for row in &rows {
                         self.meter.work(1)?;
                         self.do_set(ctx, row, items)?;
@@ -281,6 +283,7 @@ impl Executor<'_> {
                 }
                 Clause::Remove { items } => {
                     let ctx = target.writer()?;
+                    self.meter.expect(rows.len().saturating_mul(items.len()))?;
                     for row in &rows {
                         self.meter.work(1)?;
                         self.do_remove(ctx, row, items)?;
@@ -469,6 +472,7 @@ impl Executor<'_> {
                 r.direction = Direction::Outgoing;
             }
         }
+        self.meter.expect(rows.len())?;
         let mut out = Vec::new();
         for row in rows {
             self.meter.work(1)?;
@@ -629,8 +633,7 @@ impl Executor<'_> {
     // ---- DELETE ----
 
     fn do_delete(&mut self, ctx: &mut WriteContext<'_>, rows: &[Row], detach: bool, exprs: &[Expr]) -> Result<()> {
-        let mut nodes = BTreeSet::new();
-        let mut rels = BTreeSet::new();
+        let (mut nodes, mut rels) = (Vec::new(), Vec::new());
         {
             let env = self.env(ctx.graph());
             for row in rows {
@@ -639,10 +642,10 @@ impl Executor<'_> {
                     match env.eval(e, row)? {
                         Val::Null => {}
                         Val::Node(id) => {
-                            nodes.insert(id);
+                            nodes.push(id);
                         }
                         Val::Rel(id) => {
-                            rels.insert(id);
+                            rels.push(id);
                         }
                         other => {
                             return Err(type_err(format!(
@@ -653,7 +656,12 @@ impl Executor<'_> {
                     }
                 }
             }
+            nodes.sort_unstable();
+            nodes.dedup();
             if detach {
+                // each relationship is in the lists of two nodes at most
+                let degrees = nodes.iter().filter_map(|n| env.graph.node(*n)).map(|n| n.degree()).sum::<usize>();
+                self.meter.expect(nodes.len() + degrees / 2)?;
                 for n in &nodes {
                     if let Some(node) = env.graph.node(*n) {
                         rels.extend(node.outgoing().iter().map(|a| a.rel()));
@@ -662,6 +670,9 @@ impl Executor<'_> {
                 }
             }
         }
+        rels.sort_unstable();
+        rels.dedup();
+        self.meter.expect(rels.len() + nodes.len())?;
         // newest first: see `AdjacencyList::remove` in the graph
         for r in rels.into_iter().rev() {
             self.meter.work(1)?;

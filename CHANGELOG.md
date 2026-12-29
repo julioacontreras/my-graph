@@ -61,6 +61,9 @@ Upgrade notes:
   arrives then waits for it to end or to be undone, usually microseconds and in
   the worst case, during a bulk load, about 0.1 s. Any other write works on a
   copy that shares what it does not touch. Writes still run one at a time.
+- Large deletes are faster: `DETACH DELETE` of 50,000 nodes and 100,000
+  relationships takes 180 ms instead of 300 in version 0.4. A write with too many
+  changes to make in place uses a copy from the start.
 - Commits that arrive during an fsync share the next one. With 32 threads
   writing, from 6,300 to 26,600 commits per second. If an fsync fails, all the
   commits it was for fail and are undone.
@@ -69,6 +72,9 @@ Upgrade notes:
 - In exchange for the above, some searches over long adjacency lists are slower:
   query 9 of LSQB by 14% in SF0.1 and 45% in SF1. Loading the relationships of
   `tree_volume` through an index takes 60% longer; loading LSQB does not.
+  In memory, eight threads of short reads next to one that never stops writing
+  go from 1,034,000 to about 300,000 reads per second, while the writes go from
+  12,800 to 34,000.
 - `MATCH` clauses that follow each other are searched together when the result
   is the same, instead of storing the rows of each one for the next. A `LIMIT`
   stops all of them, and the search starts from the most selective node of any.

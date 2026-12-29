@@ -6,7 +6,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::catalog::IdAllocator;
-use crate::error::Result;
+use crate::error::{MyGraphError, Result};
 use crate::graph::{Change, Graph, NodeId, RelId};
 use crate::value::{PropertyMap, Value};
 
@@ -19,9 +19,16 @@ pub fn now_millis() -> u64 {
 pub struct Journal {
     redo: Vec<Change>,
     undo: Vec<Change>,
+    no_undo: bool,
 }
 
 impl Journal {
+    /// For changes to a copy that is dropped if anything fails. Not having to
+    /// say how to undo them makes deleting faster.
+    pub fn without_undo() -> Self {
+        Journal { no_undo: true, ..Journal::default() }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.redo.is_empty()
     }
@@ -48,6 +55,9 @@ impl Journal {
 
     /// Undoes every change recorded after `mark`, newest first.
     pub fn rollback_to(&mut self, graph: &mut Graph, mark: usize) -> Result<()> {
+        if self.no_undo {
+            return Err(MyGraphError::Transaction("this journal cannot undo changes".into()));
+        }
         while self.undo.len() > mark {
             let undo = self.undo.pop().expect("len checked");
             self.redo.pop();
@@ -75,6 +85,17 @@ impl<'a> WriteContext<'a> {
 
     /// Applies a change and journals it. Returns `false` if it was a no-op.
     pub fn apply(&mut self, change: Change) -> Result<bool> {
+        if self.journal.no_undo {
+            let changed = match &change {
+                Change::DeleteNode { id } => self.graph.delete_node(*id).map(|_| true)?,
+                Change::DeleteRelationship { id } => self.graph.delete_relationship(*id).map(|_| true)?,
+                other => self.graph.apply(other)?.is_some(),
+            };
+            if changed {
+                self.journal.redo.push(change);
+            }
+            return Ok(changed);
+        }
         match self.graph.apply(&change)? {
             Some(inverse) => {
                 self.journal.redo.push(change);

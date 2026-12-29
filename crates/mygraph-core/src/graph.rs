@@ -999,6 +999,42 @@ impl Graph {
         })
     }
 
+    /// [`Change::DeleteNode`], returning what was deleted.
+    pub(crate) fn delete_node(&mut self, id: NodeId) -> Result<Node> {
+        let node = self.nodes.get(id).ok_or_else(|| node_not_found(id))?;
+        if node.degree() > 0 {
+            return Err(MyGraphError::Execution(format!(
+                "cannot delete node {id} because it still has relationships; use DETACH DELETE"
+            )));
+        }
+        let node = self.nodes.remove(id).expect("checked above");
+        for l in node.labels.iter() {
+            if let Some(set) = self.label_index.get_mut(l) {
+                set.remove(id);
+            }
+            self.unindex_node(*l, id, &node.properties);
+        }
+        Ok(node)
+    }
+
+    /// [`Change::DeleteRelationship`], returning what was deleted.
+    pub(crate) fn delete_relationship(&mut self, id: RelId) -> Result<Relationship> {
+        let rel = self.relationships.remove(id).ok_or_else(|| rel_not_found(id))?;
+        if let Some(n) = self.nodes.get_mut(rel.start_node()) {
+            n.outgoing.remove(id);
+            n.degree -= 1;
+        }
+        if let Some(n) = self.nodes.get_mut(rel.end_node()) {
+            n.incoming.remove(id);
+            n.degree -= 1;
+        }
+        if let Some(set) = self.rel_type_index.get_mut(&rel.rel_type) {
+            set.remove(id);
+        }
+        self.path_cache.relationship_deleted(id);
+        Ok(rel)
+    }
+
     /// Applies a change and returns its inverse, or `None` when the change was a no-op.
     pub fn apply(&mut self, change: &Change) -> Result<Option<Change>> {
         match change {
@@ -1035,19 +1071,7 @@ impl Graph {
                 Ok(Some(Change::DeleteNode { id: *id }))
             }
             Change::DeleteNode { id } => {
-                let node = self.nodes.get(*id).ok_or_else(|| node_not_found(*id))?;
-                if node.degree() > 0 {
-                    return Err(MyGraphError::Execution(format!(
-                        "cannot delete node {id} because it still has relationships; use DETACH DELETE"
-                    )));
-                }
-                let node = self.nodes.remove(*id).expect("checked above");
-                for l in node.labels.iter() {
-                    if let Some(set) = self.label_index.get_mut(l) {
-                        set.remove(*id);
-                    }
-                    self.unindex_node(*l, *id, &node.properties);
-                }
+                let node = self.delete_node(*id)?;
                 Ok(Some(Change::CreateNode {
                     id: *id,
                     labels: node.labels.iter().map(|l| self.labels.name(*l).to_string()).collect(),
@@ -1083,19 +1107,7 @@ impl Graph {
                 Ok(Some(Change::DeleteRelationship { id: *id }))
             }
             Change::DeleteRelationship { id } => {
-                let rel = self.relationships.remove(*id).ok_or_else(|| rel_not_found(*id))?;
-                if let Some(n) = self.nodes.get_mut(rel.start_node()) {
-                    n.outgoing.remove(*id);
-                    n.degree -= 1;
-                }
-                if let Some(n) = self.nodes.get_mut(rel.end_node()) {
-                    n.incoming.remove(*id);
-                    n.degree -= 1;
-                }
-                if let Some(set) = self.rel_type_index.get_mut(&rel.rel_type) {
-                    set.remove(*id);
-                }
-                self.path_cache.relationship_deleted(*id);
+                let rel = self.delete_relationship(*id)?;
                 Ok(Some(Change::CreateRelationship {
                     id: *id,
                     start: rel.start_node(),

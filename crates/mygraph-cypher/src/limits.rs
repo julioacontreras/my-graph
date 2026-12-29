@@ -48,6 +48,9 @@ impl Limits {
     }
 }
 
+/// The least that a change takes, to know which writes have no time to end.
+const CHANGE: Duration = Duration::from_micros(1);
+
 const WORK_PER_CHECK: usize = 1024;
 /// With [`Limits::exclusive`], where each piece of work can be a change.
 const WORK_PER_CHECK_EXCLUSIVE: usize = 32;
@@ -109,6 +112,19 @@ impl<'b> Meter<'b> {
     #[inline]
     pub fn spend(&self, n: usize) {
         self.until_check.set(self.until_check.get().saturating_sub(n));
+    }
+
+    /// Before making `changes`: with [`Limits::exclusive`], fails if there is no
+    /// time for them. Finding out halfway would mean undoing the first ones.
+    pub fn expect(&self, changes: usize) -> Result<()> {
+        let Budget { limits: Limits { exclusive: Some(_), .. }, deadline: Some(deadline), .. } = self.budget else {
+            return Ok(());
+        };
+        let needed = CHANGE.saturating_mul(u32::try_from(changes).unwrap_or(u32::MAX));
+        if deadline.saturating_duration_since(Instant::now()) < needed {
+            return Err(MyGraphError::LimitExceeded(format!("no time for {changes} changes")));
+        }
+        Ok(())
     }
 
     #[cold]
@@ -173,6 +189,20 @@ mod tests {
         assert!(matches!(m.work(1_000), Err(MyGraphError::LimitExceeded(_))));
         let budget = Budget::new(&limits.exclusive(&Arc::default(), Duration::ZERO));
         assert!(Meter::new(&budget).work(1_000).is_err(), "out of patience");
+    }
+
+    #[test]
+    fn an_exclusive_write_knows_when_it_has_no_time() {
+        let exclusive = |limits: Limits| Budget::new(&limits.exclusive(&Arc::default(), Duration::from_secs(60)));
+        let budget = exclusive(Limits::default());
+        assert!(Meter::new(&budget).expect(1_000_000).is_ok());
+        assert!(matches!(Meter::new(&budget).expect(60_000_001), Err(MyGraphError::LimitExceeded(_))));
+        assert!(Meter::new(&budget).expect(usize::MAX).is_err());
+        // the others are only stopped by the time they really take
+        let budget = Budget::new(&Limits::new(Some(Duration::from_secs(60)), None));
+        assert!(Meter::new(&budget).expect(usize::MAX).is_ok());
+        let budget = Budget::new(&Limits::default());
+        assert!(Meter::new(&budget).expect(usize::MAX).is_ok());
     }
 
     #[test]
