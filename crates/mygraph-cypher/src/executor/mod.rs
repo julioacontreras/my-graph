@@ -1221,6 +1221,8 @@ fn extract_aggregates(e: &Expr, aggs: &mut Vec<AggSpec>) -> Result<Expr> {
             }
             Expr::Index(a, b) | Expr::Binary(_, a, b) => pending.extend([&mut **a, &mut **b]),
             Expr::List(items) | Expr::FunctionCall { args: items, .. } => pending.extend(items),
+            // the rest of a comprehension has no aggregates: they run per item
+            Expr::ListComprehension { list, .. } => pending.push(list),
             Expr::Map(entries) => pending.extend(entries.iter_mut().map(|(_, v)| v)),
             Expr::Case { operand, branches, default } => {
                 pending.extend(operand.as_deref_mut());

@@ -380,6 +380,14 @@ pub enum Expr {
         branches: Vec<(Expr, Expr)>,
         default: Option<Box<Expr>>,
     },
+    /// `[variable IN list WHERE filter | body]`. The variable only exists in
+    /// `filter` and `body`, where it hides an outer one with the same name.
+    ListComprehension {
+        variable: Name,
+        list: Box<Expr>,
+        filter: Option<Box<Expr>>,
+        body: Option<Box<Expr>>,
+    },
     /// `(a)-[:R]->(b)` as a condition: whether the pattern has a match with
     /// the variables it uses, which are all bound. Only in `WHERE`.
     Pattern(Box<PathPattern>),
@@ -435,7 +443,8 @@ impl Expr {
     }
 
     /// Pre-order traversal of the expression tree. The variables of a pattern
-    /// are visited as [`Expr::Variable`]s.
+    /// are visited as [`Expr::Variable`]s. The variable of a list comprehension
+    /// is not visited: every variable visited comes from outside the expression.
     pub fn walk(&self, f: &mut dyn FnMut(&Expr)) {
         f(self);
         match self {
@@ -458,6 +467,16 @@ impl Expr {
                 }
                 if let Some(d) = default {
                     d.walk(f);
+                }
+            }
+            Expr::ListComprehension { variable, list, filter, body } => {
+                list.walk(f);
+                for e in [filter, body].into_iter().flatten() {
+                    e.walk(&mut |x| {
+                        if !matches!(x, Expr::Variable(v) if v == variable) {
+                            f(x);
+                        }
+                    });
                 }
             }
             Expr::Pattern(p) => {

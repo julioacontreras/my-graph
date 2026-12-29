@@ -618,6 +618,9 @@ impl Env<'_> {
                 }
                 default.as_ref().map_or(Ok(Val::Null), |d| self.eval(d, row))
             }
+            Expr::ListComprehension { variable, list, filter, body } => {
+                self.list_comprehension(variable, list, filter.as_deref(), body.as_deref(), row)
+            }
             Expr::Pattern(p) => matcher::exists(self, p, row).map(Val::Bool),
             Expr::Property(..)
             | Expr::Index(..)
@@ -626,6 +629,43 @@ impl Env<'_> {
             | Expr::IsNull { .. }
             | Expr::HasLabels(..) => unreachable!("evaluated by apply"),
         }
+    }
+
+    /// Apart from [`Env::eval_operand`] to keep the stack frame of that one small.
+    #[inline(never)]
+    fn list_comprehension(
+        &self,
+        variable: &Name,
+        list: &Expr,
+        filter: Option<&Expr>,
+        body: Option<&Expr>,
+        row: &Row,
+    ) -> Result<Val> {
+        let items = match self.eval(list, row)? {
+            Val::Null => return Ok(Val::Null),
+            Val::List(items) => items,
+            other => {
+                return Err(type_err(format!("a list comprehension expects a LIST, got {}", other.type_name())));
+            }
+        };
+        let mut scope = row.clone();
+        let mut out = Vec::new();
+        for item in items.iter() {
+            self.meter.work(1)?;
+            scope.insert(variable, item.clone());
+            if let Some(f) = filter {
+                match self.eval(f, &scope)? {
+                    Val::Bool(true) => {}
+                    Val::Bool(false) | Val::Null => continue,
+                    other => return Err(type_err(format!("WHERE expects a BOOLEAN, got {}", other.type_name()))),
+                }
+            }
+            out.push(match body {
+                Some(b) => self.eval(b, &scope)?,
+                None => item.clone(),
+            });
+        }
+        Ok(Val::list(out))
     }
 
     pub fn property(&self, base: &Val, key: &str) -> Result<Val> {

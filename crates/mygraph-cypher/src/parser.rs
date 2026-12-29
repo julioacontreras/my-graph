@@ -1200,6 +1200,7 @@ impl Parser<'_> {
                 self.expect(&Tok::RParen, "`)`")?;
                 Ok(e)
             }
+            Tok::LBracket if self.at_comprehension() => self.list_comprehension(),
             Tok::LBracket => {
                 self.advance();
                 Ok(Expr::List(self.exprs_until(&Tok::RBracket, "`,` or `]`")?))
@@ -1244,6 +1245,65 @@ impl Parser<'_> {
             }
             _ => Err(self.error("expected an expression")),
         }
+    }
+
+    /// Whether the `[` of an expression starts a list comprehension: a variable,
+    /// `IN`, and no comma before the `WHERE`, `|` or `]` that ends the list.
+    /// `[x IN a, y]` is a list of two values. It only looks at the tokens ahead,
+    /// for the same reason as [`Parser::at_pattern`].
+    fn at_comprehension(&self) -> bool {
+        let is_variable = match self.peek_at(1) {
+            Tok::Ident(s) => !["true", "false", "null"].iter().any(|k| s.eq_ignore_ascii_case(k)),
+            Tok::QuotedIdent(_) => true,
+            _ => false,
+        };
+        if !is_variable || !self.is_kw_at(2, "IN") {
+            return false;
+        }
+        let mut i = self.pos + 3;
+        while let Some(t) = self.toks.get(i) {
+            match &t.tok {
+                Tok::LParen | Tok::LBracket | Tok::LBrace => {
+                    i = self.after_group(i);
+                    continue;
+                }
+                Tok::Comma => return false,
+                Tok::Pipe | Tok::RBracket => return true,
+                // not the property `x.where` nor the label `x:Where`
+                Tok::Ident(s)
+                    if s.eq_ignore_ascii_case("WHERE") && !matches!(self.toks[i - 1].tok, Tok::Dot | Tok::Colon) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// `[x IN list WHERE condition | expression]`; the last two are optional.
+    fn list_comprehension(&mut self) -> Result<Expr> {
+        self.expect(&Tok::LBracket, "`[`")?;
+        let variable = self.variable("a variable")?;
+        self.expect_kw("IN")?;
+        let list = Box::new(self.expr()?);
+        let mut height = self.height;
+        let mut part = |p: &mut Self, present: bool| -> Result<Option<Box<Expr>>> {
+            if !present {
+                return Ok(None);
+            }
+            let e = p.expr()?;
+            height = height.max(p.height);
+            Ok(Some(Box::new(e)))
+        };
+        let has_filter = self.eat_kw("WHERE");
+        let filter = part(self, has_filter)?;
+        let has_body = self.eat(&Tok::Pipe);
+        let body = part(self, has_body)?;
+        self.expect(&Tok::RBracket, if has_body { "`]`" } else { "`|` or `]`" })?;
+        self.grow(height)?;
+        Ok(Expr::ListComprehension { variable, list, filter, body })
     }
 
     fn case_expr(&mut self) -> Result<Expr> {
