@@ -70,8 +70,10 @@ Upgrade notes:
 - Automatic checkpoints run in the background, and `Database::checkpoint` does
   not stop other threads. The WAL is moved to `wal.prev.log` meanwhile.
 - In exchange for the above, some searches over long adjacency lists are up to
-  20% slower, and an embedded program that loads the relationships of
-  `tree_volume` by property takes 50% longer; the server loads it 8% faster.
+  20% slower. Finding the distinct nodes within 9 hops takes as long as before
+  with 100,000 elements, but twice as long with 6 million: from 9 to 17-19 ms.
+  An embedded program that loads the relationships of `tree_volume` by
+  property takes 50% longer; the server loads it 8% faster.
   In memory, eight threads of short reads next to one that never stops writing
   go from 1,034,000 to about 300,000 reads per second, while the writes go from
   12,800 to 34,000.
