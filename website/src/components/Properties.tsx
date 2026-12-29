@@ -52,6 +52,8 @@ const PROPS = [
 const SECONDARY = [
   "Multiple databases and schemas",
   "Property indexes and a rule-based planner",
+  "Reads that do not wait for writes",
+  "Time and row limits per query",
   "Unique and not-null constraints",
   "Built-in procedures: CALL db.labels(), db.strategy()",
   "--json output for scripts and agents",

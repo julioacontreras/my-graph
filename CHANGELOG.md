@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.0
 
 Reads no longer wait for writes, a single query can no longer take the whole
 server down, and graphs take half the memory: 217 bytes per node or

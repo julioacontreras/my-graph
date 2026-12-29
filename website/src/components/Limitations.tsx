@@ -3,7 +3,7 @@ import { Section } from "./ui/Section";
 
 const ROWS: [string, string][] = [
   ["Graphs that fit in RAM", "Graphs larger than memory (no page-based storage)"],
-  ["Many concurrent readers, one writer at a time", "Many concurrent writers (no MVCC)"],
+  ["Many concurrent readers that do not wait for writes", "Many concurrent writers (writes run one at a time)"],
   ["Trusted networks, local or embedded use", "Authentication or TLS (AUTH is accepted but not checked)"],
   ["Cypher reads, writes, MERGE, UNION and paths", "CALL subqueries or user-defined procedures"],
   ["Equality and range lookups, unique and not-null constraints", "Composite indexes and constraints"],

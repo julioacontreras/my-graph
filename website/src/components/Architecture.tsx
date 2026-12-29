@@ -17,7 +17,8 @@ const PARTS = [
   { name: "Cypher pipeline", body: "Lexer → parser → semantic checks → rule-based planner → executor." },
   { name: "In-memory graph", body: "Nodes and relationships with label and property indexes." },
   { name: "Adaptive execution", body: "Small graphs and index lookups use one thread. Long reads on larger graphs are split between threads. CALL db.strategy() shows what is in use." },
-  { name: "Persistence", body: "WAL + snapshot checkpoints, crash recovery, torn-write detection, exclusive directory lock." },
+  { name: "Snapshot reads", body: "A read sees the database as it was when it started, and goes on while others write." },
+  { name: "Persistence", body: "WAL + snapshot checkpoints in the background, crash recovery, torn-write detection, exclusive directory lock." },
   { name: "Wire protocol v1", body: "Documented in PROTOCOL.md. One session per connection.", href: links.protocol },
 ];
 
@@ -50,8 +51,8 @@ export function Architecture() {
             </div>
           ))}
           <p className="text-sm leading-relaxed text-muted">
-            <strong className="text-fg">Good to know:</strong> the whole graph lives in RAM, and writes are serialised.
-            An open transaction blocks other connections, so keep transactions short.{" "}
+            <strong className="text-fg">Good to know:</strong> the whole graph lives in RAM, and writes run one at a
+            time. An open transaction makes other writes wait, but not reads, so keep transactions short.{" "}
             <a className="link" href={links.designDecisions}>Design decisions</a>
           </p>
         </div>

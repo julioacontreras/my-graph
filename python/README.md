@@ -125,16 +125,17 @@ spliced into the query text.
 | `NotFoundError`, `AlreadyExistsError` | Unknown or duplicate database/schema |
 | `TransactionError` | e.g. COMMIT with no open transaction |
 | `ConstraintError` | A write broke a unique or not-null constraint; the statement was undone |
+| `LimitError` | The statement went over the server's time or row limit and was undone |
 | `QueryError` | Base class of the above; `.code` holds the engine error kind |
 | `ProtocolError` | The server or the client broke protocol v1 |
 | `ConnectionClosedError` | Cannot connect, or the connection was lost/closed |
 
 An error in a statement does not close the connection.
 
-## Notes for MyGraph v0.1
+## Notes
 
-- An open transaction blocks every other connection until it commits or rolls
-  back. Keep transactions short.
+- Reads do not wait for writes. An open transaction makes the writes of every
+  other connection wait until it commits or rolls back. Keep transactions short.
 - While a transaction is open, everything sent on that client runs inside it.
 - A client serializes its requests with a lock. Threads that share one
   client also share its current database and transaction, so use one client

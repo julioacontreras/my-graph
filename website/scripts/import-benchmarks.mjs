@@ -1,6 +1,6 @@
 // Fills src/data/benchmarks.json with new results, so no number is copied by hand.
 //
-//   node scripts/import-benchmarks.mjs --engines latest.json --version 0.6.0   # five engines
+//   node scripts/import-benchmarks.mjs --engines latest.json --version 0.7.0   # five engines
 //   node scripts/import-benchmarks.mjs --sizes old.json new.json                # two MyGraph versions
 //
 // `--engines` takes the output of the graph database benchmark (its `latest.json`);

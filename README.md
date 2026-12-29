@@ -604,7 +604,7 @@ turns off the split reads and the checkpoint spacing.
 
 ## Status
 
-Current version: **v0.6**.
+Current version: **v0.7**.
 
 | Area | Implemented |
 |---|---|
