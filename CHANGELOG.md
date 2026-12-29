@@ -3,7 +3,7 @@
 ## Unreleased
 
 Reads no longer wait for writes, a single query can no longer take the whole
-server down, and graphs take half the memory: 225 bytes per node or
+server down, and graphs take half the memory: 217 bytes per node or
 relationship instead of 448 in the tree of `tree_volume`. With an fsync per
 commit, 32 threads and 5% writes, on 6 processors and 60,000 elements:
 
@@ -21,7 +21,7 @@ result:
 | SF0.1, version 0.6.0 | 2.5M | 4 GB | 6 of 9: two syntax errors, one out of memory |
 | SF0.1 | 2.5M | 4 GB | 9 of 9 |
 | SF0.3 | 7.4M | 4 GB | 9 of 9 |
-| SF1 | 26M | 8 GB | 9 of 9, with a peak of 3.0 GiB |
+| SF1 | 26M | 8 GB | 9 of 9, with a peak of 2.9 GiB |
 
 Upgrade notes:
 
@@ -69,9 +69,9 @@ Upgrade notes:
   commits it was for fail and are undone.
 - Automatic checkpoints run in the background, and `Database::checkpoint` does
   not stop other threads. The WAL is moved to `wal.prev.log` meanwhile.
-- In exchange for the above, some searches over long adjacency lists are slower:
-  query 9 of LSQB by 14% in SF0.1 and 45% in SF1. Loading the relationships of
-  `tree_volume` through an index takes 60% longer; loading LSQB does not.
+- In exchange for the above, some searches over long adjacency lists are up to
+  15% slower, and an embedded program that loads the relationships of
+  `tree_volume` by property takes 50% longer; the server loads it 8% faster.
   In memory, eight threads of short reads next to one that never stops writing
   go from 1,034,000 to about 300,000 reads per second, while the writes go from
   12,800 to 34,000.
@@ -97,6 +97,10 @@ Upgrade notes:
 - `count(*)` no longer visits every match when the last steps of a pattern only
   add to the count: the ways to complete it are counted once per node. Query 1
   of LSQB SF0.1 goes from 6.6 s to 55 ms.
+- Conditions such as `NOT (a)-[:KNOWS]-(b)` remember the neighbours of a node
+  that many rows ask about, instead of searching its relationships for each
+  row. Query 9 of LSQB SF0.1 goes from 306 to 88 ms, and in SF1 from 15.4
+  to 2.4 s.
 - Closing a cycle looks at the shorter of two adjacency lists, and paths that
   share a node with others are followed in the order that discards most. Query 3
   of LSQB SF0.1 goes from 3.9 to 0.4 s.

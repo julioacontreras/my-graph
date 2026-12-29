@@ -341,6 +341,7 @@ impl IndexKey {
 /// Cypher compares an integer with a float; keys that share an `f64` are the
 /// integers in order and then the float.
 impl Ord for IndexKey {
+    #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
             (IndexKey::Bool(a), IndexKey::Bool(b)) => a.cmp(b),
@@ -356,6 +357,7 @@ impl Ord for IndexKey {
 }
 
 impl PartialOrd for IndexKey {
+    #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
@@ -408,11 +410,12 @@ impl ValueRange {
 }
 
 /// The nodes holding one indexed value. Most indexed keys are unique, so a
-/// single id is stored inline instead of in a set (one block each).
+/// single id is stored inline instead of in a set (one block each). Small, so
+/// that searching an index reads little memory.
 #[derive(Debug, Clone)]
 enum Postings {
     One(NodeId),
-    Many(IdBits),
+    Many(Box<IdBits>),
 }
 
 impl Postings {
@@ -423,7 +426,7 @@ impl Postings {
                 let mut set = IdBits::default();
                 set.insert(*x);
                 set.insert(id);
-                *self = Postings::Many(set);
+                *self = Postings::Many(Box::new(set));
             }
             Postings::Many(set) => {
                 set.insert(id);

@@ -480,6 +480,8 @@ pub(crate) struct Env<'a> {
     pub tuning: &'a Tuning,
     /// Counts the work of this thread against the limits of the query.
     pub meter: &'a Meter<'a>,
+    /// Of the nodes that conditions keep asking about.
+    pub neighbours: matcher::Neighbours,
 }
 
 /// Cache of compiled regular expressions, keyed by the source pattern.

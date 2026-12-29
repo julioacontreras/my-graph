@@ -173,7 +173,14 @@ impl Executor<'_> {
     where
         Self: 'g,
     {
-        Env { graph, params: self.params, regexes: self.regexes, tuning: self.tuning, meter: self.meter }
+        Env {
+            graph,
+            params: self.params,
+            regexes: self.regexes,
+            tuning: self.tuning,
+            meter: self.meter,
+            neighbours: matcher::Neighbours::default(),
+        }
     }
 
     fn run(&mut self, q: &Query, target: &mut Target<'_, '_>) -> Result<ExecResult> {

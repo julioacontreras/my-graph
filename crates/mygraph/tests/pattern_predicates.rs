@@ -198,3 +198,45 @@ fn nested_parentheses_do_not_take_exponential_time() {
     let maps = format!("MATCH (x) WHERE {}1{} RETURN x", "({a: ".repeat(45), "})".repeat(45));
     assert!(matches!(error(&db, &maps), MyGraphError::Type(_)));
 }
+
+/// With long adjacency lists the neighbours of a node are remembered while
+/// other rows ask about it. A length of one is answered in another way.
+#[test]
+fn many_rows_about_the_same_node_give_the_same() {
+    let db = Database::in_memory().unwrap();
+    db.execute("UNWIND range(0, 39) AS i CREATE (:P {i: i})", params! {}).unwrap();
+    db.execute("MATCH (n:P) WHERE n.i % 3 = 0 SET n:Q", params! {}).unwrap();
+    // about 75 relationships per node, some repeated and some loops
+    for (rel, when) in [("K", "k % 5 = 0"), ("L", "k % 5 = 1"), ("M", "k % 5 > 1")] {
+        let q = format!(
+            "UNWIND range(1, 1500) AS k WITH k, (k * k + 7 * k) % 40 AS a, (k * 31 + k / 40) % 40 AS b WHERE {when}
+             MATCH (x:P {{i: a}}), (y:P {{i: b}}) CREATE (x)-[:{rel}]->(y)"
+        );
+        db.execute(&q, params! {}).unwrap();
+    }
+    let rows = |q: String| db.execute(&q, params! {}).unwrap_or_else(|e| panic!("{q}: {e}")).rows;
+    for types in ["", ":K", ":L", ":K|L", ":K|Unknown", ":Unknown"] {
+        for (left, right) in [("-", "->"), ("<-", "-"), ("-", "-")] {
+            for (x, y) in [("x", "y"), ("y", "x"), ("x", "y:Q"), ("x:Q", "y"), ("x", "x")] {
+                let condition = |len: &str| format!("({x}){left}[{types}{len}]{right}({y})");
+                for query in [
+                    "MATCH (x:P), (y:P) WHERE $c RETURN x.i, y.i ORDER BY x.i, y.i",
+                    "MATCH (x:P)-[:K]-(z)-[:L]-(y) WHERE NOT $c RETURN x.i, y.i, count(*) AS n ORDER BY x.i, y.i",
+                ] {
+                    let [fast, slow] = ["", "*1..1"].map(|len| rows(query.replace("$c", &condition(len))));
+                    assert_eq!(fast, slow, "{query} {}", condition(""));
+                }
+            }
+        }
+    }
+    // two conditions about the same nodes, and one that changes on the way
+    let both = "MATCH (x:P), (y:P) WHERE (x)-[:K]->(y) AND NOT (x)-[:L]->(y) RETURN count(*)";
+    let slow = both.replace(":K]", ":K*1..1]").replace(":L]", ":L*1..1]");
+    assert_eq!(rows(both.into()), rows(slow));
+    let created = rows(
+        "MATCH (x:P {i: 1}), (y:P) WHERE NOT (x)-[:L]->(y) CREATE (x)-[:L]->(y)
+         WITH DISTINCT 1 AS one MATCH (x:P {i: 1}), (y:P) WHERE (x)-[:L]->(y) RETURN count(*)"
+            .into(),
+    );
+    assert_eq!(created, vec![vec![Value::Integer(40)]]);
+}

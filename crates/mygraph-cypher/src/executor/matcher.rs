@@ -18,14 +18,15 @@
 //! whole MATCH clause, node and relationship checks on every step), so the plan only
 //! changes how fast results are found, not which results are found.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use mygraph_core::{
-    Adjacent, Graph, Helpers, IdMap, IdSet, LabelId, MyGraphError, Node, NodeId, PathKey, Properties, RelId, Result,
-    Value, ValueRange,
+    Adjacent, Adjacents, Graph, Helpers, IdMap, IdSet, LabelId, MyGraphError, Node, NodeId, PathKey, Properties, RelId,
+    RelTypeId, Result, Value, ValueRange,
 };
 
 use crate::ast::*;
@@ -134,10 +135,84 @@ pub(crate) fn exists(env: &Env<'_>, p: &PathPattern, row: &Row) -> Result<bool> 
     Ok(any.0)
 }
 
+/// Types in a condition that [`adjacent`] can check.
+const MAX_TYPES: usize = 4;
+
+/// Remembers the neighbours of a node while conditions such as
+/// `NOT (a)-[:R]-(b)` ask about it row after row with another node each time,
+/// instead of going through one of the two lists for each row. It lives as
+/// long as an [`Env`], in which the graph does not change.
+#[derive(Default)]
+pub(crate) struct Neighbours(RefCell<[Remembered; 2]>);
+
+#[derive(Default)]
+struct Remembered {
+    of: Option<NeighboursOf>,
+    /// Relationships visited since it is the same node.
+    visited: usize,
+    /// Once that has cost as much as collecting them.
+    nodes: Option<IdSet<NodeId>>,
+}
+
+/// The nodes next to `id` through relationships of `types`, or of any.
+#[derive(Clone, Copy, PartialEq)]
+struct NeighboursOf {
+    id: NodeId,
+    direction: Direction,
+    any: bool,
+    types: [Option<RelTypeId>; MAX_TYPES],
+}
+
+impl Neighbours {
+    /// Shorter lists are not worth remembering.
+    const SHORT: usize = 16;
+    /// Longer ones could take too much memory.
+    const LONG: usize = 1 << 20;
+
+    /// Whether the two ends are neighbours, if it is known for either of them:
+    /// each comes with its node and the id of the other. If not, the caller
+    /// visits `cost` relationships to find out.
+    fn find(&self, ends: [(NeighboursOf, &Node, NodeId); 2], cost: usize) -> Option<bool> {
+        if cost <= Self::SHORT {
+            return None;
+        }
+        let mut remembered = self.0.borrow_mut();
+        for (r, (of, node, other)) in remembered.iter_mut().zip(ends) {
+            if r.of != Some(of) {
+                *r = Remembered { of: Some(of), visited: 0, nodes: None };
+            }
+            if r.nodes.is_none() && r.visited > node.degree() && node.degree() <= Self::LONG {
+                r.nodes = Some(of.collect(node));
+            }
+            if let Some(nodes) = &r.nodes {
+                return Some(nodes.contains(&other));
+            }
+            r.visited += cost;
+        }
+        None
+    }
+}
+
+impl NeighboursOf {
+    fn collect(&self, node: &Node) -> IdSet<NodeId> {
+        let mut nodes = IdSet::default();
+        let mut add = |list: Adjacents<'_>| {
+            let wanted = list.iter().filter(|a| self.any || self.types.contains(&Some(a.rel_type)));
+            nodes.extend(wanted.map(Adjacent::other));
+        };
+        if self.direction != Direction::Incoming {
+            add(node.outgoing());
+        }
+        if self.direction != Direction::Outgoing {
+            add(node.incoming());
+        }
+        nodes
+    }
+}
+
 /// [`exists`] for the usual conditions, `(a)-[:R]->(b)` and `(a)-[:R]->()`,
 /// without planning or allocating. `None` when `p` is not one of them.
 fn adjacent(env: &Env<'_>, p: &PathPattern, row: &Row) -> Result<Option<bool>> {
-    const MAX_TYPES: usize = 4;
     let [(rel, end)] = &p.steps[..] else { return Ok(None) };
     if rel.variable.is_some() || rel.length.is_some() || rel.types.len() > MAX_TYPES || p.properties().next().is_some()
     {
@@ -178,6 +253,14 @@ fn adjacent(env: &Env<'_>, p: &PathPattern, row: &Row) -> Result<Option<bool>> {
                 None => far_pattern.labels.is_empty() || g.node(a.other()).is_some_and(|n| has_labels(n, far_pattern)),
             }
     };
+    if let (Some((a_id, a)), Some((b_id, b))) = (from, to) {
+        let key = |id, direction| NeighboursOf { id, direction, any: rel.types.is_empty(), types };
+        let ends = [(key(a_id, rel.direction), a, b_id), (key(b_id, flip(rel.direction)), b, a_id)];
+        if let Some(found) = env.neighbours.find(ends, near.degree()) {
+            env.meter.work(1)?;
+            return Ok(Some(found));
+        }
+    }
     env.meter.work(1 + near.degree())?;
     Ok(Some(
         (direction != Direction::Incoming && near.outgoing().any(matches))
@@ -894,7 +977,8 @@ impl<'e, 'g> Matcher<'e, 'g> {
         let work = || {
             let regexes = RegexCache::default(); // not shared: threads would wait for each other
             let meter = Meter::new(budget);
-            let env = Env { graph, params, regexes: &regexes, tuning, meter: &meter };
+            let neighbours = Neighbours::default();
+            let env = Env { graph, params, regexes: &regexes, tuning, meter: &meter, neighbours };
             let m = Matcher::with_plan(&env, Arc::clone(plan));
             let mut row = row.clone();
             while !failed.load(Ordering::Relaxed) {
