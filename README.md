@@ -363,6 +363,8 @@ MATCH (u:User {name: 'Bob'}) DETACH DELETE u
 
 // Lists
 UNWIND [1, 2, 3] AS x RETURN x * 2 AS y
+RETURN [x IN [1, 2, 3] WHERE x > 1 | x * 2] AS doubled
+MATCH p = (:User {name: 'Alice'})-[:KNOWS*1..3]->() RETURN [n IN nodes(p) | n.name] AS names
 
 // Regular expressions match the whole string; (?i) ignores case
 MATCH (u:User) WHERE u.email =~ '(?i).*@example\\.com' RETURN u.name
@@ -395,6 +397,13 @@ A pattern is a condition too, in `WHERE` only: `(a)-[:KNOWS]->(b)` is true if
 such a path exists. It can use variables but not introduce them, and it is false
 if one of them is `null`. A spaced double minus before a parenthesis, `(a) - -(b)`,
 reads as the pattern `(a)--(b)`: write `(a) + (b)`.
+
+A list comprehension, `[x IN list WHERE condition | expression]`, makes a list
+from another. `WHERE` and `|` are optional, and `x` only exists inside the
+brackets. The list can use aggregate functions, as in
+`[u IN collect(user) | u.name]`, but `condition` and `expression` cannot; nor can
+they use a pattern as a condition. `[x IN list]` is a copy of the list: to get a
+list with a boolean, write `[(x IN list)]`.
 
 **Functions** (names are case-insensitive):
 
@@ -610,7 +619,7 @@ Current version: **v0.7**.
 |---|---|
 | Model | Directed property graph: nodes with multiple labels, typed relationships, properties (`null`, bool, int, float, string, bytes, list, map) |
 | Databases / schemas | Multiple databases with isolated schemas; `CREATE/DROP/USE DATABASE`, `CREATE/DROP/USE SCHEMA`, `SHOW DATABASES/SCHEMAS` |
-| Cypher | `MATCH`, `OPTIONAL MATCH`, `WHERE` (also with patterns as conditions), variable-length relationships (`-[:T*1..5]->`), named paths (`p = ...`), `shortestPath` / `allShortestPaths`, `CREATE`, `MERGE` (`ON CREATE` / `ON MATCH`), `SET` (`=`, `+=`, labels), `REMOVE`, `DELETE`, `DETACH DELETE`, `UNWIND`, `WITH`, `RETURN` (`DISTINCT`, `ORDER BY`, `SKIP`, `LIMIT`), `UNION` / `UNION ALL`, `CALL` built-in procedures, `count/sum/avg/min/max/collect`, `CASE`, `=~` regular expressions, parameters, scalar functions; errors carry line/column |
+| Cypher | `MATCH`, `OPTIONAL MATCH`, `WHERE` (also with patterns as conditions), variable-length relationships (`-[:T*1..5]->`), named paths (`p = ...`), `shortestPath` / `allShortestPaths`, `CREATE`, `MERGE` (`ON CREATE` / `ON MATCH`), `SET` (`=`, `+=`, labels), `REMOVE`, `DELETE`, `DETACH DELETE`, `UNWIND`, `WITH`, `RETURN` (`DISTINCT`, `ORDER BY`, `SKIP`, `LIMIT`), `UNION` / `UNION ALL`, `CALL` built-in procedures, `count/sum/avg/min/max/collect`, `CASE`, `=~` regular expressions, list comprehensions, parameters, scalar functions; errors carry line/column |
 | Constraints | Unique and not-null constraints on a node label and property (`CREATE CONSTRAINT ... REQUIRE n.p IS UNIQUE` / `IS NOT NULL`, `DROP CONSTRAINT`, `SHOW CONSTRAINTS`), checked at the end of each statement |
 | Indexes and planning | Label and relationship-type indexes; property indexes for equality and ranges (`CREATE INDEX FOR (n:L) ON (n.p)` or `CREATE INDEX ON :L(p)`, `DROP INDEX`, `SHOW INDEXES`), used by inline properties, `WHERE n.p = x`, `IN`, `<`, `<=`, `>`, `>=` and `STARTS WITH`; `id(n) = x` and `id(r) = x` lookups; each path starts from its most selective node or relationship and `WHERE` is checked as soon as its variables are bound |
 | Paths | Bidirectional breadth-first `shortestPath`, weighted `shortestPath(..., {weight: 'p'})` (bidirectional Dijkstra), `allShortestPaths`; per-schema cache of path searches with change-based invalidation |

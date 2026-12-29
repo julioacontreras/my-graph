@@ -39,9 +39,12 @@ Upgrade notes:
   `MATCH` clauses.
 - `(a) - -(b)` is now the pattern `(a)--(b)`, as in other Cypher databases, and
   no longer a double minus.
+- `[x IN list]` is now a list comprehension, as in other Cypher databases, and no
+  longer a list with one boolean. For that, write `[(x IN list)]`.
 
 ### Added
 
+- List comprehensions: `[n IN nodes(p) WHERE n.age > 30 | n.name]`.
 - Patterns as conditions in `WHERE`: `WHERE NOT (a)-[:KNOWS]->(b)`. They can
   only use variables that already exist.
 - Limits per query: `Config::query_timeout` and `Config::query_max_rows`, or

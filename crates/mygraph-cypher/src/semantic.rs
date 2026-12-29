@@ -315,6 +315,22 @@ fn check_condition_pattern(p: &PathPattern, scope: &HashSet<Name>) -> Result<()>
     check_patterns(std::slice::from_ref(p), scope)
 }
 
+/// Checks the condition or the result of a list comprehension, which run once
+/// per item. Their variables are checked with the rest of the expression.
+fn check_comprehension_part(e: &Expr) -> Result<()> {
+    if e.contains_aggregate() {
+        return Err(MyGraphError::Semantic(
+            "aggregate functions cannot be used for each item of a list comprehension, only in its list".into(),
+        ));
+    }
+    let mut has_pattern = false;
+    e.walk(&mut |x| has_pattern |= matches!(x, Expr::Pattern(_)));
+    if has_pattern {
+        return Err(MyGraphError::Semantic("a pattern cannot be a condition inside a list comprehension".into()));
+    }
+    Ok(())
+}
+
 fn check(e: &Expr, scope: &HashSet<Name>, aggregates_allowed: bool, patterns_allowed: bool) -> Result<()> {
     let mut err = None;
     e.walk(&mut |sub| {
@@ -328,6 +344,9 @@ fn check(e: &Expr, scope: &HashSet<Name>, aggregates_allowed: bool, patterns_all
             Expr::Pattern(p) => err = check_condition_pattern(p, scope).err(),
             Expr::Variable(v) if !scope.contains(v) => {
                 err = Some(MyGraphError::Semantic(format!("variable `{v}` is not defined")));
+            }
+            Expr::ListComprehension { filter, body, .. } => {
+                err = [filter, body].into_iter().flatten().find_map(|e| check_comprehension_part(e).err());
             }
             Expr::CountStar if !aggregates_allowed => {
                 err = Some(MyGraphError::Semantic("aggregate functions are only allowed in RETURN and WITH".into()));

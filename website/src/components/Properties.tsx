@@ -11,7 +11,7 @@ const PROPS = [
         <code className="inline-code">MATCH</code>, <code className="inline-code">OPTIONAL MATCH</code>,{" "}
         <code className="inline-code">MERGE</code>, <code className="inline-code">UNION</code>,{" "}
         <code className="inline-code">WITH</code>, <code className="inline-code">UNWIND</code>, aggregations,
-        regular expressions, variable-length paths and <code className="inline-code">shortestPath</code>, by hops
+        regular expressions, list comprehensions, variable-length paths and <code className="inline-code">shortestPath</code>, by hops
         or by a weight property. Index and constraint syntax from both Neo4j and Memgraph.
       </>
     ),
