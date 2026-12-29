@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/julioacontreras/my-graph-2/actions/workflows/docker.yml"><img alt="Docker image" src="https://github.com/julioacontreras/my-graph-2/actions/workflows/docker.yml/badge.svg"></a>
+  <a href="https://github.com/julioacontreras/my-graph/actions/workflows/docker.yml"><img alt="Docker image" src="https://github.com/julioacontreras/my-graph/actions/workflows/docker.yml/badge.svg"></a>
   <a href="https://hub.docker.com/r/julioacontreras/mygraph"><img alt="Docker pulls" src="https://img.shields.io/docker/pulls/julioacontreras/mygraph"></a>
   <a href="https://pypi.org/project/mygraph-client/"><img alt="PyPI" src="https://img.shields.io/pypi/v/mygraph-client?label=mygraph-client"></a>
   <a href="https://crates.io/crates/mygraph-client"><img alt="crates.io" src="https://img.shields.io/crates/v/mygraph-client?label=mygraph-client"></a>
@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <a href="https://julioacontreras.github.io/my-graph-2/"><strong>Website</strong></a> ·
+  <a href="https://julioacontreras.github.io/my-graph/"><strong>Website</strong></a> ·
   <a href="#installation"><strong>Installation</strong></a> ·
   <a href="#usage"><strong>Usage</strong></a> ·
   <a href="#reference"><strong>Reference</strong></a> ·
@@ -60,7 +60,7 @@ the `mygraph` CLI, the Python or Rust client, or any client that speaks
 | Server (Docker image, amd64 + arm64) | Docker Hub [`julioacontreras/mygraph`](https://hub.docker.com/r/julioacontreras/mygraph), also `ghcr.io/julioacontreras/mygraph` | `docker pull julioacontreras/mygraph:latest` |
 | Python client + `mygraph-client` command | PyPI [`mygraph-client`](https://pypi.org/project/mygraph-client/) | `pip install mygraph-client` |
 | Rust client | crates.io [`mygraph-client`](https://crates.io/crates/mygraph-client) ([guide](crates/mygraph-client/README.md)) | `cargo add mygraph-client` |
-| Rust CLI `mygraph` | this repository | `cargo install --git https://github.com/julioacontreras/my-graph-2.git mygraph-cli` |
+| Rust CLI `mygraph` | this repository | `cargo install --git https://github.com/julioacontreras/my-graph.git mygraph-cli` |
 
 ### Server
 
@@ -130,7 +130,7 @@ pip install mygraph-client
 Without PyPI, install it from this repository:
 
 ```bash
-pip install "git+https://github.com/julioacontreras/my-graph-2.git#subdirectory=python"
+pip install "git+https://github.com/julioacontreras/my-graph.git#subdirectory=python"
 ```
 
 It uses the standard library only. See [python/README.md](python/README.md).
@@ -138,7 +138,7 @@ It uses the standard library only. See [python/README.md](python/README.md).
 #### Rust CLI
 
 ```bash
-cargo install --git https://github.com/julioacontreras/my-graph-2.git mygraph-cli
+cargo install --git https://github.com/julioacontreras/my-graph.git mygraph-cli
 ```
 
 Or, inside this repository: `cargo build --release -p mygraph-cli`, which
@@ -150,7 +150,7 @@ The `mygraph` crate is not on crates.io yet. Add it as a git dependency:
 
 ```toml
 [dependencies]
-mygraph = { git = "https://github.com/julioacontreras/my-graph-2.git" }
+mygraph = { git = "https://github.com/julioacontreras/my-graph.git" }
 ```
 
 ## Usage
@@ -734,7 +734,7 @@ them. After publishing, the crates appear at
 later.
 
 Then, for each of the three crates, open **Settings → Trusted Publishing**
-on crates.io and add: repository `julioacontreras/my-graph-2`, workflow
+on crates.io and add: repository `julioacontreras/my-graph`, workflow
 `crates.yml`, environment `crates-io`.
 
 #### Later releases

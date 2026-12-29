@@ -1,4 +1,4 @@
-export const REPO = "https://github.com/julioacontreras/my-graph-2";
+export const REPO = "https://github.com/julioacontreras/my-graph";
 const blob = `${REPO}/blob/main`;
 
 export const links = {

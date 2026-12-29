@@ -17,7 +17,7 @@ const jsonLd = {
   operatingSystem: "Linux, macOS (Docker: amd64, arm64)",
   softwareVersion: VERSION,
   license: "https://opensource.org/licenses/MIT",
-  codeRepository: "https://github.com/julioacontreras/my-graph-2",
+  codeRepository: "https://github.com/julioacontreras/my-graph",
   downloadUrl: ["https://hub.docker.com/r/julioacontreras/mygraph", "https://pypi.org/project/mygraph-client/"],
   offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
   ...(site ? { url: site } : {}),

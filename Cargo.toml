@@ -18,8 +18,8 @@ rust-version = "1.89"
 publish = false
 authors = ["Julio Contreras"]
 license = "MIT"
-repository = "https://github.com/julioacontreras/my-graph-2"
-homepage = "https://julioacontreras.github.io/my-graph-2/"
+repository = "https://github.com/julioacontreras/my-graph"
+homepage = "https://julioacontreras.github.io/my-graph/"
 
 [workspace.dependencies]
 mygraph-core = { path = "crates/mygraph-core", version = "0.7.0" }

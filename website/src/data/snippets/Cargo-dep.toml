@@ -1,2 +1,2 @@
 [dependencies]
-mygraph = { git = "https://github.com/julioacontreras/my-graph-2.git" }
+mygraph = { git = "https://github.com/julioacontreras/my-graph.git" }

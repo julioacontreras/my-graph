@@ -6,7 +6,7 @@ export function useStars() {
   const [stars, setStars] = useState<number | null>(STARS_AT_BUILD);
   useEffect(() => {
     const ctrl = new AbortController();
-    fetch("https://api.github.com/repos/julioacontreras/my-graph-2", { signal: ctrl.signal })
+    fetch("https://api.github.com/repos/julioacontreras/my-graph", { signal: ctrl.signal })
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => typeof d?.stargazers_count === "number" && setStars(d.stargazers_count))
       .catch(() => {});

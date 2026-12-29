@@ -1,7 +1,7 @@
 # mygraph-client (Python)
 
 Python client for the MyGraph server. It talks to the server over TCP using
-MyGraph protocol v1 ([PROTOCOL.md](https://github.com/julioacontreras/my-graph-2/blob/main/PROTOCOL.md))
+MyGraph protocol v1 ([PROTOCOL.md](https://github.com/julioacontreras/my-graph/blob/main/PROTOCOL.md))
 and needs only the standard library (Python ≥ 3.10).
 
 ## Install
@@ -182,7 +182,7 @@ uvx twine check dist/*
 ```
 
 The trusted publisher on PyPI is set for repository
-`julioacontreras/my-graph-2`, workflow `pypi.yml` and environment `pypi`.
+`julioacontreras/my-graph`, workflow `pypi.yml` and environment `pypi`.
 If you rename one of these, update the publisher in the project's
 **Publishing** settings on PyPI. If you don't, the upload fails with
 `invalid-publisher`.

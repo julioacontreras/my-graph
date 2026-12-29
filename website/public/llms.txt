@@ -11,13 +11,13 @@ Not supported yet: composite indexes and constraints, CALL subqueries, user-defi
 ## Docs
 
 - [Full quick reference](llms-full.txt): status, install, CLIs, JSON result format, sessions, Cypher examples, indexes
-- [README](https://github.com/julioacontreras/my-graph-2#readme): overview, embedded Rust usage, workspace
-- [Python client](https://github.com/julioacontreras/my-graph-2/blob/main/python/README.md): `pip install mygraph-client`, API and errors
-- [Wire protocol v1](https://github.com/julioacontreras/my-graph-2/blob/main/PROTOCOL.md)
-- [Changelog](https://github.com/julioacontreras/my-graph-2/blob/main/CHANGELOG.md)
+- [README](https://github.com/julioacontreras/my-graph#readme): overview, embedded Rust usage, workspace
+- [Python client](https://github.com/julioacontreras/my-graph/blob/main/python/README.md): `pip install mygraph-client`, API and errors
+- [Wire protocol v1](https://github.com/julioacontreras/my-graph/blob/main/PROTOCOL.md)
+- [Changelog](https://github.com/julioacontreras/my-graph/blob/main/CHANGELOG.md)
 
 ## Install
 
 - Server: `docker run -d --name mygraph -p 6660:6660 -v mygraph-data:/data julioacontreras/mygraph:latest`
 - Python client and `mygraph-client` command: `pip install mygraph-client`
-- Rust CLI: `cargo install --git https://github.com/julioacontreras/my-graph-2.git mygraph-cli`
+- Rust CLI: `cargo install --git https://github.com/julioacontreras/my-graph.git mygraph-cli`
